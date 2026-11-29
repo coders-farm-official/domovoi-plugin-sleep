@@ -1,11 +1,10 @@
 """Sound synthesis + catalog.
 
-Where the sounds come from: **nowhere** — ffmpeg's ``anoisesrc`` filter
-synthesizes the classic sleep-sound family locally (white / pink /
-brown noise), and filter chains shape two more from brown noise: a soft
-fan (gentle low-pass + faint flutter) and ocean swells (slow ~12 s
-amplitude waves). No downloads, no licensing, no accounts, works
-offline forever.
+Where the sounds come from: **nowhere**. ffmpeg's ``anoisesrc`` filter
+makes the three plain noises (white / pink / brown), and ``synth.py``
+builds everything with a character of its own (fan, ocean, rain,
+thunderstorm, wind, crickets, campfire, stream) from noise, events and
+tones. No downloads, no licensing, no accounts, works offline forever.
 
 Files land in ``MUSIC_DIR/<sounds_subdir>/`` because the per-room MPD
 players only see the music library. They are deliberately **finite**
@@ -33,7 +32,7 @@ from domovoi_plugin_sleep import synth
 log = logging.getLogger(__name__)
 
 # Version bump forces regeneration of every builtin (recipe changes).
-RECIPE_VERSION = 1
+RECIPE_VERSION = 2
 
 SIDECAR_NAME = ".domovoi-sleep.json"
 
@@ -53,38 +52,28 @@ class Sound:
 
 # ─── builtin recipes ─────────────────────────────────────────────────────
 #
-# key → (title, filename stem, lavfi filtergraph). Amplitudes are chosen
-# so the five sounds land at roughly similar loudness; the satellite's
-# hardware mixer stays the single volume control (core invariant), so
-# no loudnorm pass — deterministic output matters more.
+# key → (title, filename stem, noise color, amplitude). The plain noises
+# are ffmpeg's; everything with a character of its own is in synth.py.
+# Amplitudes put each at -22 LUFS in mono, the level synth.LEVELS sets
+# for the rest, so switching sounds never jumps the volume. The seeds
+# are fixed so a file is the same every time it is rendered, and stereo
+# takes two differently-seeded sources so the channels don't match.
 
-_RECIPES: dict[str, tuple[str, str, str]] = {
-    "white noise": (
-        "White noise", "white-noise",
-        "anoisesrc=color=white:amplitude=0.35",
-    ),
-    "pink noise": (
-        "Pink noise", "pink-noise",
-        "anoisesrc=color=pink:amplitude=0.5",
-    ),
-    "brown noise": (
-        "Brown noise", "brown-noise",
-        "anoisesrc=color=brown:amplitude=0.6",
-    ),
-    "fan": (
-        "Soft fan", "soft-fan",
-        # Low-passed brown noise with a faint 24 Hz flutter — reads as a
-        # box fan two rooms away.
-        "anoisesrc=color=brown:amplitude=0.7,lowpass=f=420,tremolo=f=24:d=0.12",
-    ),
-    "ocean": (
-        "Ocean", "ocean",
-        # Slow 10 s amplitude swells over muffled brown noise. NOTE:
-        # tremolo's frequency floor is 0.1 Hz — anything slower fails
-        # the filtergraph parse (caught by the recipe smoke test).
-        "anoisesrc=color=brown:amplitude=0.8,lowpass=f=900,tremolo=f=0.1:d=0.75",
-    ),
+_RECIPES: dict[str, tuple[str, str, str, float]] = {
+    "white noise": ("White noise", "white-noise", "white", 0.096),
+    "pink noise": ("Pink noise", "pink-noise", "pink", 0.43),
+    "brown noise": ("Brown noise", "brown-noise", "brown", 0.47),
 }
+
+
+def recipe_graph(key: str, *, stereo: bool) -> str:
+    """The lavfi filtergraph that renders builtin ``key``."""
+    _title, _stem, color, amp = _RECIPES[key]
+    src = f"anoisesrc=color={color}:amplitude={amp}"
+    if not stereo:
+        return f"{src}:seed=11"
+    return f"{src}:seed=11[l];{src}:seed=12[r];[l][r]amerge=inputs=2"
+
 
 # Spoken aliases → canonical builtin key.
 ALIASES: dict[str, str] = {
@@ -197,7 +186,7 @@ async def generate_builtins(cfg, music_dir: str) -> list[str]:
     channels = "2" if cfg.stereo else "1"
     generated: list[str] = []
 
-    for key, (title, stem, filtergraph) in _RECIPES.items():
+    for key, (title, stem, _color, _amp) in _RECIPES.items():
         out = folder / f"{stem}.ogg"
         if out.exists() and not drifted:
             continue
@@ -205,7 +194,7 @@ async def generate_builtins(cfg, music_dir: str) -> list[str]:
         await _encode_ogg(
             [
                 "-f", "lavfi",
-                "-i", filtergraph,
+                "-i", recipe_graph(key, stereo=bool(cfg.stereo)),
                 "-t", str(duration_sec),
                 "-ac", channels,
                 "-ar", "44100",
@@ -252,7 +241,7 @@ def catalog(cfg, music_dir: str) -> dict[str, Sound]:
     out: dict[str, Sound] = {}
 
     builtin_entries = [
-        (key, title, stem) for key, (title, stem, _g) in _RECIPES.items()
+        (key, title, stem) for key, (title, stem, _c, _a) in _RECIPES.items()
     ] + [
         (key, title, stem) for key, (title, stem, _s) in synth.NATURAL_SOUNDS.items()
     ]
