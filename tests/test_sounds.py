@@ -135,7 +135,7 @@ def fake_ffmpeg(monkeypatch):
 async def test_generate_fresh_renders_all(tmp_path, fake_ffmpeg):
     cfg = make_settings()
     generated = await sounds.generate_builtins(cfg, str(tmp_path / "music"))
-    assert len(generated) == 11          # 5 ffmpeg recipes + 6 natural
+    assert len(generated) == 11          # 3 ffmpeg recipes + 8 natural
     folder = _folder(tmp_path, cfg)
     assert (folder / "brown-noise.ogg").exists()
     assert (folder / "rain.ogg").exists()
