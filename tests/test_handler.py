@@ -114,10 +114,10 @@ class _Recorder:
             for k in catalog_keys
         }
 
-        def fake_catalog(cfg, music_dir):
+        def fake_catalog(folder):
             return cat
 
-        def fake_resolve(cfg, music_dir, spoken):
+        def fake_resolve(folder, spoken):
             key = sounds.normalize_key(spoken)
             for candidate in (key, f"{key} noise", f"{key} sounds"):
                 if candidate in cat:

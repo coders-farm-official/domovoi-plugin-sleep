@@ -25,11 +25,13 @@ async def test_recipe_renders(tmp_path, key):
     ffmpeg call — so the .ogg.tmp temp naming is exercised too. The
     temp name once broke every render (ffmpeg can't pick a muxer for
     '.tmp'; _encode_ogg pins -f ogg)."""
-    title, stem, graph = sounds._RECIPES[key]
+    title, stem, _color, _amp = sounds._RECIPES[key]
     out = tmp_path / f"{stem}.ogg"
-    await sounds._encode_ogg(
-        ["-f", "lavfi", "-i", graph, "-t", "1", "-ac", "1", "-ar", "44100"],
-        out, title, timeout=60.0,
-    )
+    for stereo in (False, True):
+        await sounds._encode_ogg(
+            ["-f", "lavfi", "-i", sounds.recipe_graph(key, stereo=stereo),
+             "-t", "1", "-ac", "2" if stereo else "1", "-ar", "44100"],
+            out, title, timeout=60.0,
+        )
     assert out.exists() and out.stat().st_size > 1000
     assert not out.with_suffix(".ogg.tmp").exists()

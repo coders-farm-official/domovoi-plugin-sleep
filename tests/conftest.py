@@ -145,9 +145,10 @@ class FakeMPDClient:
     async def update_paths(self, uris: list[str]) -> None:
         self.updated = getattr(self, "updated", []) + list(uris)
 
-    async def queue_add_tracks(self, specs: list[dict]) -> list[dict]:
-        self.appended = getattr(self, "appended", []) + [s["file_path"] for s in specs]
-        return [{"file": s["file_path"], "id": 1} for s in specs]
+    async def queue_add_files(self, uris: list[str], position: int | None = None) -> list[dict]:
+        """A relay URL per passage (1.5.0: the passages are no library files)."""
+        self.appended = getattr(self, "appended", []) + list(uris)
+        return [{"file": u, "id": i + 1} for i, u in enumerate(uris)]
 
 
 class RecordingNowPlaying:
@@ -186,6 +187,18 @@ def wire_fake_mpd(sdk) -> "_ClientMap":
     return clients
 
 
+def seed_sound_files(data_dir: Path) -> Path:
+    """Every built-in's file, a few bytes each, in the sounds folder:
+    ``relay_file`` plays only a file that exists (1.5.0)."""
+    from domovoi_plugin_sleep import sounds
+
+    folder = Path(data_dir) / "sounds"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in sounds.builtin_files():
+        (folder / name).write_bytes(b"OggS")
+    return folder
+
+
 # ─── stub tier ───────────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -214,6 +227,7 @@ async def live_sdk(tmp_path):
         await conn.execute(text("TRUNCATE plugin_sleep.stories CASCADE"))
 
     sdk = build_sdk("sleep", version="1.0.0", data_dir=tmp_path / "data")
+    seed_sound_files(tmp_path / "data")
     sdk.config = make_settings()
     sdk.realtime = FakeRealtime()
     sdk.playback = RecordingPlayback()

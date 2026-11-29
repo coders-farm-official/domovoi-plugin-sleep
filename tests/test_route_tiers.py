@@ -43,6 +43,8 @@ CORE_TIERS = {
     ("POST", "/stories"): "device",
     ("POST", "/stories/ideas"): "device",
     ("POST", "/stories/{story_id}/stop"): "device",
+    # 1.5.0: a household's own sounds, added and removed from the page.
+    ("POST", "/sounds/remove"): "device",
     ("POST", "/regenerate"): "admin",
 }
 WEB_TIERS = {
@@ -62,6 +64,8 @@ WEB_TIERS = {
     ("GET", "/stories/history/export"): "device",
     ("GET", "/stories/{story_id}/text"): "device",
     ("GET", "/stories/{story_id}/export"): "device",
+    ("POST", "/sounds/upload"): "device",
+    ("POST", "/sounds/remove"): "device",
     ("POST", "/regenerate"): "admin",
 }
 
