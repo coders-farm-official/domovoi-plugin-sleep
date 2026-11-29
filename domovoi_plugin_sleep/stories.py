@@ -110,31 +110,21 @@ def _now() -> datetime:
 
 # ─── files ────────────────────────────────────────────────────────────────
 
-def stories_dir(cfg, music_dir: str) -> Path:
-    return sounds.sounds_dir(music_dir, cfg.sounds_subdir) / STORIES_SUBDIR
+def stories_dir(sdk) -> Path:
+    """Where the passages live: inside the sounds folder, in the plugin's
+    own data folder (sounds.py, "Files live in")."""
+    return sounds.folder(sdk) / STORIES_SUBDIR
 
 
 def segment_filename(story_id: int, n: int) -> str:
-    # Unique basenames: the room player finds a fresh file by its name.
     return f"story-{story_id}-{n:03d}.ogg"
 
 
-def segment_uri(cfg, filename: str) -> str:
-    return f"{cfg.sounds_subdir}/{STORIES_SUBDIR}/{filename}"
-
-
-def stories_folder_uri(cfg) -> str:
-    """The MPD URI of the Stories folder: what a room's player is told to
-    read after a passage is written. Never the passage's own file URI:
-    MPD (0.23) skips ``update <file>`` while the file's folder is not in
-    its database yet, which it never is for a house's (or a room's) first
-    story, so the first passage was "No such song" and nothing played.
-    ``update <folder>`` adds missing folders and reads only what changed."""
-    return f"{cfg.sounds_subdir}/{STORIES_SUBDIR}"
-
-
-def story_uri_prefix(cfg, story_id: int) -> str:
-    return f"{cfg.sounds_subdir}/{STORIES_SUBDIR}/story-{story_id}-"
+def is_story_file(sdk, path: Path, story_id: int) -> bool:
+    """Whether ``path`` (a playing file, sounds.file_of) is one of this
+    story's passages."""
+    return (path.parent.name == STORIES_SUBDIR
+            and path.name.startswith(f"story-{story_id}-"))
 
 
 def session_key(story_id: int) -> str:
@@ -258,7 +248,7 @@ async def start(
     audience = audience if audience in AUDIENCES else "kids"
     bed_key: str | None = None
     if bed_sound:
-        bed = sounds.resolve(sdk.config, sdk.core_config.music_dir, bed_sound)
+        bed = sounds.resolve(sounds.folder(sdk), bed_sound)
         if bed is None:
             raise StoryError(f"I don't have a sound called {bed_sound}.")
         bed_key = bed.key
@@ -529,15 +519,12 @@ async def _encode_passage(sdk: PluginSDK, story: dict[str, Any], wav: bytes,
     try:
         bed = None
         if story["bed_sound"]:
-            bed = sounds.resolve(sdk.config, sdk.core_config.music_dir,
-                                 story["bed_sound"])
+            bed = sounds.resolve(sounds.folder(sdk), story["bed_sound"])
         pad = f"apad=pad_dur={PASSAGE_GAP_SEC}"
         if bed is None:
             args = ["-i", str(wav_tmp), "-af", pad, "-ac", "1"]
         else:
-            bed_path = sounds.sounds_dir(
-                sdk.core_config.music_dir, sdk.config.sounds_subdir
-            ) / bed.filename
+            bed_path = sounds.folder(sdk) / bed.filename
             loop_sec = max(60.0, float(sdk.config.file_length_min) * 60.0)
             offset = story["audio_sec"] % loop_sec
             args = [
@@ -575,7 +562,7 @@ async def write_passage(sdk: PluginSDK, story: dict[str, Any], *, words: int,
     wav = await sdk.speech.render(passage, room_id=story["room_id"])
     duration = wav_seconds(wav) + PASSAGE_GAP_SEC
     filename = segment_filename(story["id"], n)
-    out = stories_dir(sdk.config, sdk.core_config.music_dir) / filename
+    out = stories_dir(sdk) / filename
     await _encode_passage(sdk, story, wav, out, f"{title} ({n})")
 
     summary = story["summary"]
@@ -616,10 +603,7 @@ async def _to_room(sdk: PluginSDK, story: dict[str, Any], seg: dict[str, Any]) -
     """Put a fresh passage in the story's room: the first one (or one
     after the room ran dry) starts it, later ones join its queue."""
     room_id = story["room_id"]
-    cfg = sdk.config
-    uri = segment_uri(cfg, seg["filename"])
     client = await sdk.playback.mpd_client_for(room_id)
-    await client.update_paths([stories_folder_uri(cfg)])
 
     active = await sessions.active_session(sdk, room_id)
     ours = active is not None and story_id_of(active["sound_key"]) == story["id"]
@@ -629,16 +613,14 @@ async def _to_room(sdk: PluginSDK, story: dict[str, Any], seg: dict[str, Any]) -
             state = await client.state()
         except Exception:  # noqa: BLE001
             state = None
-    if ours and state != "stop":
-        for _ in range(20):          # the player indexes the new file
-            if await client.queue_add_tracks([{"file_path": uri}]):
-                break
-            await asyncio.sleep(0.5)
-        else:
-            log.warning("storytime: room %s never found %s", room_id, uri)
-        return
-    if seg["n"] > 1 and not ours:
+    if not ours and seg["n"] > 1:
         return                       # the room moved on; the writer stops it
+    # Minted only now: a mint ends any remote stream the room is playing.
+    uri = await sounds.player_url(sdk, room_id, stories_dir(sdk) / seg["filename"])
+    if ours and state != "stop":
+        if not await client.queue_add_files([uri]):
+            log.warning("storytime: room %s's player refused passage %s", room_id, seg["n"])
+        return
     for _ in range(20):
         resp = await sdk.playback.play_url(
             room_id, uri, title=story_title(story), artist=None,
@@ -668,11 +650,13 @@ async def _finish_in_room(sdk: PluginSDK, story: dict[str, Any]) -> None:
     room_id = story["room_id"]
     if not story["bed_sound"]:
         return
-    bed = sounds.resolve(sdk.config, sdk.core_config.music_dir, story["bed_sound"])
+    folder = sounds.folder(sdk)
+    bed = sounds.resolve(folder, story["bed_sound"])
     if bed is None:
         return
+    uri = await sounds.player_url(sdk, room_id, folder / bed.filename)
     client = await sdk.playback.mpd_client_for(room_id)
-    await client.queue_add_tracks([{"file_path": sounds.mpd_uri(sdk.config, bed)}])
+    await client.queue_add_files([uri])
     fresh = await get(sdk, story["id"]) or story
     started = fresh["playback_started_at"] or _now()
     stop_at = (started + timedelta(seconds=fresh["audio_sec"])
@@ -804,7 +788,7 @@ async def _tidy(sdk: PluginSDK) -> None:
             )
         ).scalars().all()
         if files:
-            folder = stories_dir(sdk.config, sdk.core_config.music_dir)
+            folder = stories_dir(sdk)
             for filename in files:
                 try:
                     (folder / filename).unlink(missing_ok=True)

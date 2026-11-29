@@ -269,14 +269,14 @@ class SleepHandler(Handler):
         minutes: int | None,
     ) -> Response:
         cfg = self.sdk.config
-        music_dir = self.sdk.core_config.music_dir
+        folder = sounds.folder(self.sdk)
 
         if spoken_sound is None:
-            sound = sounds.resolve(cfg, music_dir, DEFAULT_SOUND_KEY)
+            sound = sounds.resolve(folder, DEFAULT_SOUND_KEY)
         else:
-            sound = sounds.resolve(cfg, music_dir, spoken_sound)
+            sound = sounds.resolve(folder, spoken_sound)
         if sound is None:
-            available = ", ".join(sounds.catalog(cfg, music_dir)) or None
+            available = ", ".join(sounds.catalog(folder)) or None
             if available is None:
                 return self._reply(
                     ctx,
@@ -382,7 +382,7 @@ class SleepHandler(Handler):
         return self._reply(ctx, "Okay, I've stopped the story.")
 
     def _list(self, ctx: Context) -> Response:
-        cat = sounds.catalog(self.sdk.config, self.sdk.core_config.music_dir)
+        cat = sounds.catalog(sounds.folder(self.sdk))
         if not cat:
             return self._reply(
                 ctx,

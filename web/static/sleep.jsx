@@ -10,6 +10,8 @@
  *   * GET  /api/plugins/sleep/overview      — rooms, sessions, catalog
  *   * POST /api/plugins/sleep/play|stop     — open (daily-use)
  *   * POST /api/plugins/sleep/regenerate    — admin
+ *   * POST /api/plugins/sleep/sounds/upload?name=… — add a sound (the
+ *     body is the file); POST /sounds/remove {key} — remove one
  *   * POST /api/plugins/sleep/stories[/ideas|/{id}/stop] — Storytime
  *   * GET  /api/plugins/sleep/stories/{id}  — a browser story's passages
  *     (and its heartbeat)
@@ -72,6 +74,115 @@ const useNow = (enabled) => {
     return () => clearInterval(t);
   }, [enabled]);
   return now;
+};
+
+/* ---- Your own sounds (1.5.0) ------------------------------------- */
+/* Added here, kept in Sleep's own folder: they never show up in Music. */
+const SLEEP_UPLOAD_TYPES = '.mp3,.ogg,.opus,.flac,.wav,.m4a,audio/*';
+const SLEEP_MAX_MB = 300;
+
+const OwnSoundsCard = ({ sounds, movedOut, fire, refresh }) => {
+  const [busy, setBusy] = React.useState(false);
+  const [confirm, setConfirm] = React.useState(null);   // key awaiting a second tap
+  const inputRef = React.useRef(null);
+  const own = sounds.filter(s => !s.builtin);
+
+  const upload = async (files) => {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    setBusy(true);
+    let added = 0;
+    for (const file of list) {
+      if (file.size > SLEEP_MAX_MB * 1024 * 1024) {
+        fire(`${file.name} is over ${SLEEP_MAX_MB} MB`);
+        continue;
+      }
+      try {
+        const r = await apiFetchRaw(
+          `${SLEEP_API}/sounds/upload?name=${encodeURIComponent(file.name)}`,
+          { method: 'POST', body: file,
+            headers: { 'Content-Type': file.type || 'application/octet-stream' } },
+        );
+        if (!r.ok) {
+          let msg = `the server said ${r.status}`;
+          try {
+            const body = await r.json();
+            if (body && typeof body.detail === 'string') msg = body.detail;
+          } catch { /* not JSON: keep the status */ }
+          fire(`couldn't add ${file.name}: ${msg}`);
+          continue;
+        }
+        added += 1;
+      } catch (e) {
+        if (!isAuthFailure(e)) fire(`couldn't add ${file.name}: ${apiErrorText(e)}`);
+      }
+    }
+    if (added) fire(added === 1 ? 'sound added' : `${added} sounds added`);
+    if (inputRef.current) inputRef.current.value = '';
+    setBusy(false);
+    refresh();
+  };
+
+  const remove = async (key) => {
+    if (confirm !== key) { setConfirm(key); return; }
+    setConfirm(null);
+    setBusy(true);
+    try {
+      await apiPost(`${SLEEP_API}/sounds/remove`, { key });
+      fire(`removed ${key}`);
+      refresh();
+    } catch (e) {
+      if (!isAuthFailure(e)) fire(`couldn't remove ${key}: ${apiErrorText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card title="your own sounds">
+      <div style={{ padding: '4px 16px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+          add a recording (real rain, your own fan) and say it by name: "play rain on
+          tent in the bedroom". mp3, ogg, opus, flac, wav or m4a, up to {SLEEP_MAX_MB} MB.
+          they stay with Sleep and never show up in your music.
+        </div>
+        {movedOut && movedOut.moved > 0 && (
+          <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+            moved {movedOut.moved} file{movedOut.moved !== 1 ? 's' : ''} out of the
+            {' '}<span className="mono">Ambient sounds</span> folder in your music
+            {movedOut.left > 0
+              ? ` · ${movedOut.left} other file${movedOut.left !== 1 ? 's' : ''} left there for you to sort out`
+              : ''}
+          </div>
+        )}
+        {own.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {own.map(s => (
+              <div key={s.key} style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span style={{ flex: '1 1 auto', minWidth: 0, overflow: 'hidden',
+                               textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13 }}>
+                  {s.title}
+                </span>
+                <Button variant={confirm === s.key ? 'secondary' : 'ghost'}
+                        disabled={busy} onClick={() => remove(s.key)}>
+                  {confirm === s.key ? 'tap again to remove' : 'remove'}
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div>
+          <input ref={inputRef} id="sleep-upload" type="file" accept={SLEEP_UPLOAD_TYPES}
+                 multiple style={{ display: 'none' }}
+                 onChange={e => upload(e.target.files)}/>
+          <Button icon="upload" disabled={busy}
+                  onClick={() => inputRef.current && inputRef.current.click()}>
+            {busy ? 'adding…' : 'add a sound'}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  );
 };
 
 /* ---- One room's card --------------------------------------------- */
@@ -906,14 +1017,13 @@ const SleepPage = () => {
         </div>
       )}
 
-      <Card title="add your own sounds">
+      {overview && overview.core_online !== false && (
+        <OwnSoundsCard sounds={sounds} movedOut={overview.moved_out} fire={fire} refresh={refresh}/>
+      )}
+
+      <Card title="good to know">
         <div style={{ padding: '4px 16px 14px', fontSize: 12, color: 'var(--fg-muted)',
                       display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div>
-            · drop any audio file into the <span className="mono">Ambient sounds</span>{' '}
-            folder inside your music library — it becomes a voice-addressable
-            sound named after the file
-          </div>
           <div>
             · voice works from any room: "play brown noise", "play ocean
             sounds in the bedroom for 30 minutes", "stop the sounds"

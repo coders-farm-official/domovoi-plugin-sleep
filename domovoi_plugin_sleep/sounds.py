@@ -6,16 +6,19 @@ builds everything with a character of its own (fan, ocean, rain,
 thunderstorm, wind, crickets, campfire, stream) from noise, events and
 tones. No downloads, no licensing, no accounts, works offline forever.
 
-Files land in ``MUSIC_DIR/<sounds_subdir>/`` because the per-room MPD
-players only see the music library. They are deliberately **finite**
-(``file_length_min``): a finite file is a fail-safe sleep timer — even
-if every timer mechanism dies, the sound ends on its own. Generation is
-compared against a params sidecar (``.domovoi-sleep.json``) so only
-drifted files are re-rendered.
+Files live in the plugin's own data folder (``<data_dir>/sounds``),
+never in the music library: a room's player plays them through the
+core's relay (``sdk.playback.relay_file``, SDK 1.21), so they don't show
+up as music. Until 1.5.0 they lived in ``MUSIC_DIR/<sounds_subdir>``;
+:func:`move_out_of_music` empties that folder once. They are
+deliberately **finite** (``file_length_min``): a finite file is a
+fail-safe sleep timer — even if every timer mechanism dies, the sound
+ends on its own. Generation is compared against a params sidecar
+(``.domovoi-sleep.json``) so only drifted files are re-rendered.
 
-The catalog is the union of the built-in recipes and any audio file the
-user drops into the folder — a dropped ``rain on tent.mp3`` becomes the
-voice-addressable sound "rain on tent".
+The catalog is the union of the built-in recipes and any audio file a
+person adds (the Sleep page's upload) — an added ``rain on tent.mp3``
+becomes the voice-addressable sound "rain on tent".
 """
 
 from __future__ import annotations
@@ -23,7 +26,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import shutil
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,8 +42,14 @@ RECIPE_VERSION = 2
 
 SIDECAR_NAME = ".domovoi-sleep.json"
 
-# Extensions we accept as user-dropped sounds.
+# Extensions we accept as a person's own sounds.
 _AUDIO_EXTS = {".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a"}
+
+#: The largest sound a person may add (bytes).
+MAX_UPLOAD_BYTES = 300 * 1024 * 1024
+
+#: Where Storytime's passages live, inside the sounds folder.
+STORIES_SUBDIR = "Stories"
 
 _KEY_RE = re.compile(r"[^a-z0-9 ]+")
 
@@ -102,8 +114,34 @@ ALIASES: dict[str, str] = {
 }
 
 
+def folder(sdk) -> Path:
+    """The sounds folder: in the plugin's own data folder."""
+    return Path(sdk.data_dir) / "sounds"
+
+
 def sounds_dir(music_dir: str, subdir: str) -> Path:
+    """The folder in the music library the sounds lived in before 1.5.0."""
     return Path(music_dir).expanduser() / subdir
+
+
+async def player_url(sdk, room_id: str, path: Path) -> str:
+    """What a room's player is handed to play ``path`` (a file in the
+    sounds folder): a relay URL on the core, bound to that room."""
+    return await sdk.playback.relay_file(room_id, path)
+
+
+def file_of(sdk, uri: str | None) -> Path | None:
+    """The file a room's playing entry stands for, when it is one of ours
+    (a relay URL for a file in the sounds folder), else None."""
+    target = sdk.playback.relay_target(uri) if uri else None
+    if not target:
+        return None
+    path = Path(target)
+    try:
+        path.relative_to(Path(os.path.realpath(folder(sdk))))
+    except ValueError:
+        return None
+    return path
 
 
 def normalize_key(raw: str) -> str:
@@ -170,12 +208,11 @@ async def _encode_ogg(
     tmp.replace(out)
 
 
-async def generate_builtins(cfg, music_dir: str) -> list[str]:
+async def generate_builtins(cfg, folder: Path) -> list[str]:
     """Render every builtin whose file is missing or whose params
     drifted from the sidecar. Returns the keys (re)generated. Raises
     only on total failure (missing ffmpeg surfaces via the system-tool
     probe as a degraded load before this ever runs)."""
-    folder = sounds_dir(music_dir, cfg.sounds_subdir)
     folder.mkdir(parents=True, exist_ok=True)
 
     wanted = _wanted_params(cfg)
@@ -233,11 +270,10 @@ async def generate_builtins(cfg, music_dir: str) -> list[str]:
 
 # ─── catalog ─────────────────────────────────────────────────────────────
 
-def catalog(cfg, music_dir: str) -> dict[str, Sound]:
+def catalog(folder: Path) -> dict[str, Sound]:
     """key → Sound for everything playable right now: builtins whose
-    file exists, plus user-dropped audio files (named by their stem).
+    file exists, plus a person's own audio files (named by their stem).
     Cheap — one directory scan."""
-    folder = sounds_dir(music_dir, cfg.sounds_subdir)
     out: dict[str, Sound] = {}
 
     builtin_entries = [
@@ -265,7 +301,7 @@ def catalog(cfg, music_dir: str) -> dict[str, Sound]:
     return out
 
 
-def resolve(cfg, music_dir: str, spoken: str) -> Sound | None:
+def resolve(folder: Path, spoken: str) -> Sound | None:
     """Resolve a spoken sound name against the catalog.
 
     The voice pattern anchors on a trailing "sounds/noise" word and
@@ -273,7 +309,7 @@ def resolve(cfg, music_dir: str, spoken: str) -> Sound | None:
     "white" while the catalog key is "white noise". Try the normalized
     form, both suffixed forms, the de-suffixed form, then aliases.
     """
-    cat = catalog(cfg, music_dir)
+    cat = catalog(folder)
     key = normalize_key(spoken)
 
     candidates = [key, f"{key} noise", f"{key} sounds"]
@@ -289,6 +325,80 @@ def resolve(cfg, music_dir: str, spoken: str) -> Sound | None:
     return None
 
 
-def mpd_uri(cfg, sound: Sound) -> str:
-    """The database-relative URI the room players address the file by."""
-    return f"{cfg.sounds_subdir}/{sound.filename}"
+def builtin_files() -> set[str]:
+    """The file names the built-in sounds render to."""
+    return ({f"{stem}.ogg" for _t, stem, _c, _a in _RECIPES.values()}
+            | {f"{stem}.ogg" for _t, stem, _s in synth.NATURAL_SOUNDS.values()})
+
+
+# ─── a person's own sounds ───────────────────────────────────────────────
+
+def upload_name(raw: str) -> str | None:
+    """A safe file name for an added sound, or None when it can't be
+    one: the base name only, printable, an accepted audio extension,
+    not a built-in's file and not hidden."""
+    name = unicodedata.normalize("NFC", Path(str(raw or "").replace("\\", "/")).name)
+    name = "".join(c for c in name if c.isprintable() and c not in '<>:"|?*').strip()
+    stem, ext = os.path.splitext(name)
+    if not stem.strip(" .") or name.startswith(".") or ext.lower() not in _AUDIO_EXTS:
+        return None
+    if len(name.encode("utf-8")) > 200 or name.lower() in builtin_files():
+        return None
+    if not normalize_key(stem):
+        return None
+    return name
+
+
+def remove_own(folder: Path, key: str) -> bool:
+    """Delete a person's own sound (never a built-in). False when there
+    is no such sound."""
+    sound = catalog(folder).get(key)
+    if sound is None or sound.builtin:
+        return False
+    (folder / sound.filename).unlink(missing_ok=True)
+    return True
+
+
+# ─── moving out of the music library (1.5.0) ─────────────────────────────
+
+def move_out_of_music(old: Path, new: Path) -> dict[str, int]:
+    """Empty the music-library folder the sounds used to live in: the
+    rendered built-ins and the sidecar are deleted (they are rendered
+    again in ``new``), a person's own audio files and Storytime's
+    passages move to ``new``. A file whose name is already taken in
+    ``new`` stays where it is. The folder goes if it ends up empty.
+    Returns ``{"removed", "moved", "left"}``."""
+    out = {"removed": 0, "moved": 0, "left": 0}
+    if not old.is_dir() or os.path.realpath(old) == os.path.realpath(new):
+        return out
+    new.mkdir(parents=True, exist_ok=True)
+    builtins = builtin_files() | {SIDECAR_NAME}
+    for sub, dest in ((old, new), (old / STORIES_SUBDIR, new / STORIES_SUBDIR)):
+        if not sub.is_dir():
+            continue
+        for path in sorted(sub.iterdir()):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if sub == old and path.name in builtins:
+                path.unlink(missing_ok=True)
+                out["removed"] += 1
+                continue
+            if path.suffix.lower() not in _AUDIO_EXTS and not path.name.endswith(".tmp"):
+                out["left"] += 1
+                continue
+            if path.name.endswith(".tmp"):
+                path.unlink(missing_ok=True)
+                continue
+            target = dest / path.name
+            if target.exists():
+                out["left"] += 1
+                continue
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(target))
+            out["moved"] += 1
+    for sub in (old / STORIES_SUBDIR, old):
+        try:
+            sub.rmdir()                     # only when empty
+        except OSError:
+            pass
+    return out

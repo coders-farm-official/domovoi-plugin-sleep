@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 from domovoi.db.session import engine
 
-from domovoi_plugin_sleep import sessions, stories
+from domovoi_plugin_sleep import sessions, sounds, stories
 from domovoi_plugin_sleep.handlers import sleep as handler_mod
 
 from conftest import requires_db, wire_fake_mpd
@@ -27,6 +27,32 @@ from conftest import requires_db, wire_fake_mpd
 
 # ─── unit tier ───────────────────────────────────────────────────────────
 
+
+
+def _passage(sdk, story_id: int, n: int):
+    """Passage ``n``'s file, made when the test needs one that isn't
+    written yet (it stands for the room playing it)."""
+    path = stories.stories_dir(sdk) / stories.segment_filename(story_id, n)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"OggS")
+    return path.resolve()
+
+
+def _playing(sdk, path, room: str = "bedroom") -> str:
+    """The relay URL a room's player holds while it plays ``path``."""
+    from domovoi import player_relay
+    from domovoi.player_route import PlayerRoute
+
+    return player_relay.mint(room, str(path), PlayerRoute(host="127.0.0.1", peer="127.0.0.1"),
+                             kind=player_relay.LOCAL)
+
+
+def _target(sdk, url):
+    from pathlib import Path
+
+    t = sdk.playback.relay_target(url)
+    return Path(t) if t else None
 
 @pytest.mark.parametrize("size,minutes", [
     ("s", 3), ("m", 10), ("l", 20), ("xl", 40), ("huge", 90),
@@ -201,15 +227,16 @@ async def test_a_room_story_starts_in_the_rooms_voice(story_env):
     assert st["title"] == "The Sleepy Fox"
     assert st["summary"] == "A fox is looking for her blanket."
     assert story_env.rendered[0][1] == "bedroom"      # the room's voice
-    uri = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 1))
+    out = stories.stories_dir(sdk) / stories.segment_filename(story["id"], 1)
+    assert out.exists()
+    assert str(sounds.folder(sdk)) in str(out) and "music" not in str(out)
     plays = [c for c in sdk.playback.calls if c["action"] == "play_url"]
-    assert plays and plays[0]["stream_url"] == uri
+    assert plays and _target(sdk, plays[0]["stream_url"]) == out.resolve()
     assert any(c["action"] == "dispatch" for c in sdk.playback.calls)
     active = await sessions.active_session(sdk, "bedroom")
     assert active["sound_key"] == stories.session_key(story["id"])
-    assert story_env.clients["bedroom"].updated == [stories.stories_folder_uri(sdk.config)]
-    out = stories.stories_dir(sdk.config, sdk.core_config.music_dir) / stories.segment_filename(story["id"], 1)
-    assert out.exists()
+    # No library to index: the passage reaches the player as a relay URL.
+    assert not hasattr(story_env.clients["bedroom"], "updated")
 
 
 @requires_db
@@ -218,14 +245,14 @@ async def test_later_passages_join_the_rooms_queue(story_env):
     sdk = story_env.sdk
     story = await stories.start(sdk, room_id="bedroom", minutes=20)
     await stories.tick(sdk)
-    first = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 1))
+    first = _playing(sdk, _passage(sdk, story["id"], 1))
     story_env.clients["bedroom"].program(state="play", current={"file": first})
 
     await stories.tick(sdk)                  # 100 s written, under the lead
     st = await stories.get(sdk, story["id"])
     assert st["segments"] == 2
-    second = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 2))
-    assert story_env.clients["bedroom"].appended == [second]
+    (queued,) = story_env.clients["bedroom"].appended
+    assert _target(sdk, queued) == _passage(sdk, story["id"], 2)
     assert len([c for c in sdk.playback.calls if c["action"] == "play_url"]) == 1
 
 
@@ -235,7 +262,7 @@ async def test_the_timer_tick_keeps_a_story_that_moved_to_its_next_passage(story
     sdk = story_env.sdk
     story = await stories.start(sdk, room_id="bedroom", minutes=20)
     await stories.tick(sdk)
-    second = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 2))
+    second = _playing(sdk, _passage(sdk, story["id"], 2))
     story_env.clients["bedroom"].program(state="play", current={"file": second})
     await sessions.enforce(sdk)
     assert await sessions.active_session(sdk, "bedroom") is not None
@@ -370,7 +397,7 @@ async def test_a_failure_after_the_story_played_stays_quiet(story_env, monkeypat
     sdk = story_env.sdk
     story = await stories.start(sdk, room_id="bedroom", minutes=20)
     await stories.tick(sdk)                  # passage 1 reaches the room
-    first = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 1))
+    first = _playing(sdk, _passage(sdk, story["id"], 1))
     story_env.clients["bedroom"].program(state="play", current={"file": first})
 
     monkeypatch.setattr(stories, "generate", _dead_model)
@@ -414,113 +441,24 @@ async def test_an_announcement_that_raises_never_breaks_the_writer(story_env, mo
 # ─── the room's player only plays what its database knows ────────────────
 
 
-class IndexingMPD:
-    """A room's MPD the way MPD 0.23 indexes a folder it can't watch (a
-    Docker Desktop bind mount gets no inotify events): a file is playable
-    only once an ``update`` read it. ``update <folder>`` reads the folder
-    from disk, adding it and any missing parents; ``update <file>`` reads
-    the file ONLY when its folder is already in the database, and is
-    silently a no-op otherwise. The second rule is what the first live
-    story hit: the Stories folder is new, so the file update did nothing
-    and the play was "No such song"."""
-
-    def __init__(self, music_dir: str, known_dirs: set[str]) -> None:
-        self.music = music_dir
-        self.dirs = set(known_dirs)
-        self.files: set[str] = set()
-        self._state = "stop"
-
-    async def update_paths(self, uris: list[str]) -> None:
-        from pathlib import Path, PurePosixPath
-
-        for uri in uris:
-            disk = Path(self.music, *PurePosixPath(uri).parts)
-            if disk.is_dir():
-                parts = PurePosixPath(uri).parts
-                for i in range(1, len(parts) + 1):
-                    self.dirs.add("/".join(parts[:i]))
-                for f in disk.rglob("*"):
-                    if f.is_file():
-                        rel = f.relative_to(self.music).as_posix()
-                        self.files.add(rel)
-                        self.dirs.add(str(PurePosixPath(rel).parent))
-            elif disk.is_file() and str(PurePosixPath(uri).parent) in self.dirs:
-                self.files.add(uri)
-
-    async def state(self) -> str:
-        return self._state
-
-    async def queue_add_tracks(self, specs: list[dict]) -> list[dict]:
-        return [{"file": s["file_path"], "id": 1} for s in specs
-                if s["file_path"] in self.files]
-
-
-def _indexing_room(sdk, monkeypatch, *, known_dirs: set[str]) -> IndexingMPD:
-    """The room's player plus a play_url that, like the core's, fails
-    (no music_action) for a file the player's database doesn't have."""
-    from domovoi.models import Response
-
-    mpd = IndexingMPD(sdk.core_config.music_dir, known_dirs)
-
-    async def mpd_client_for(room_id):
-        return mpd
-
-    recorded = sdk.playback.play_url
-
-    async def play_url(room_id, stream_url, **kw):
-        if stream_url not in mpd.files:
-            sdk.playback.calls.append({"action": "play_url_refused",
-                                       "stream_url": stream_url})
-            return Response(text="the music player wouldn't accept the stream.")
-        mpd._state = "pause"
-        return await recorded(room_id, stream_url, **kw)
-
-    async def no_wait(_sec):
-        return None
-
-    sdk.playback.mpd_client_for = mpd_client_for
-    sdk.playback.play_url = play_url
-    monkeypatch.setattr(stories.asyncio, "sleep", no_wait)
-    return mpd
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_the_first_story_plays_in_a_room_that_never_saw_the_stories_folder(
-        story_env, monkeypatch):
-    # Live 2026-11-17, dining room: "Okay, a bedtime story … It'll start
-    # in a moment", then silence: the room's player had the sounds folder
-    # but not Stories/, so the passage was never indexed.
-    sdk = story_env.sdk
-    mpd = _indexing_room(sdk, monkeypatch, known_dirs={sdk.config.sounds_subdir})
-    story = await stories.start(sdk, room_id="dining_room", minutes=3)
-
-    await stories.tick(sdk)
-
-    st = await stories.get(sdk, story["id"])
-    assert st["status"] == "playing" and not st["error"], st["error"]
-    uri = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 1))
-    assert uri in mpd.files
-    assert [c["stream_url"] for c in sdk.playback.calls if c["action"] == "play_url"] == [uri]
-    assert any(c["action"] == "dispatch" and c["music_action"] == "start"
-               for c in sdk.playback.calls)
-    active = await sessions.active_session(sdk, "dining_room")
-    assert active["sound_key"] == stories.session_key(story["id"])
-
-
 @requires_db
 @pytest.mark.asyncio
 async def test_a_first_passage_the_room_wont_play_is_a_failed_story(story_env, monkeypatch):
     # Written, but it never reached the room: the Sleep page's room card
     # must show it failed (it shows failed stories for 10 minutes), not
     # "telling" for a tick and then nothing.
-    sdk = story_env.sdk
-    mpd = _indexing_room(sdk, monkeypatch, known_dirs=set())
+    from domovoi.models import Response
 
-    async def update_nothing(uris):
+    sdk = story_env.sdk
+
+    async def refuse(room_id, stream_url, **kw):
+        return Response(text="the music player wouldn't accept the stream.")
+
+    async def no_wait(_sec):
         return None
 
-    mpd.update_paths = update_nothing
+    sdk.playback.play_url = refuse
+    monkeypatch.setattr(stories.asyncio, "sleep", no_wait)
     story = await stories.start(sdk, room_id="dining_room", minutes=3)
     await stories.tick(sdk)
 
@@ -570,17 +508,20 @@ async def test_a_story_with_a_sound_under_it_is_over_when_its_ending_has_played(
     # used to stay "telling" (and the room card "story") until the sleep
     # timer ran out, 45 minutes later.
     sdk = story_env.sdk
-    folder = stories.sounds.sounds_dir(sdk.core_config.music_dir, sdk.config.sounds_subdir)
+    folder = sounds.folder(sdk)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "gentle hum.ogg").write_bytes(b"OggS")
     story = await _play_story_to_its_end(story_env, bed_sound="gentle hum")
-    bed = stories.sounds.resolve(sdk.config, sdk.core_config.music_dir, "gentle hum")
-    bed_uri = stories.sounds.mpd_uri(sdk.config, bed)
+    bed = sounds.resolve(folder, "gentle hum")
+    # The ending queued the sound after it, as a relay URL for its file.
+    queued = story_env.clients["bedroom"].appended[-1]
+    assert _target(sdk, queued) == (folder / "gentle hum.ogg").resolve()
+    bed_uri = queued
     stop_at = (await sessions.active_session(sdk, "bedroom"))["stop_at"]
     assert stop_at is not None                       # the sleep timer, from the ending
 
     # Still on the last passage: still the story.
-    last = stories.segment_uri(sdk.config, stories.segment_filename(story["id"], 2))
+    last = _playing(sdk, _passage(sdk, story["id"], 2))
     story_env.clients["bedroom"].program(state="play", current={"file": last})
     await sessions.enforce(sdk)
     assert (await stories.get(sdk, story["id"]))["status"] == "playing"

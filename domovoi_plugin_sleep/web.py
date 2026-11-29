@@ -24,7 +24,9 @@ the snapshot stays diff-stable).
 from __future__ import annotations
 
 import logging
+import os
 import re
+import secrets
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +52,53 @@ _AUDIO_TYPES = {
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
 }
+
+
+#: The largest sound a person may add (sounds.MAX_UPLOAD_BYTES; mirrored:
+#: this process doesn't import the core side's modules).
+MAX_UPLOAD_BYTES = 300 * 1024 * 1024
+_KEY_RE = re.compile(r"[^a-z0-9 ]+")
+
+
+def _norm_key(raw: str) -> str:
+    """sounds.normalize_key, mirrored."""
+    cleaned = _KEY_RE.sub(" ", raw.lower().replace("_", " ").replace("-", " "))
+    return " ".join(cleaned.split())
+
+
+def upload_name(raw: str, builtin_files: set[str]) -> str | None:
+    """sounds.upload_name, mirrored (a test holds the two together): a
+    safe file name for an added sound, or None."""
+    name = unicodedata.normalize("NFC", Path(str(raw or "").replace("\\", "/")).name)
+    name = "".join(c for c in name if c.isprintable() and c not in '<>:"|?*').strip()
+    stem, ext = os.path.splitext(name)
+    if not stem.strip(" .") or name.startswith(".") or ext.lower() not in _AUDIO_TYPES:
+        return None
+    if len(name.encode("utf-8")) > 200 or name.lower() in builtin_files:
+        return None
+    if not _norm_key(stem):
+        return None
+    return name
+
+
+def looks_like_audio(head: bytes, ext: str) -> bool:
+    """Whether a file's first bytes are the audio its extension says."""
+    ext = ext.lower()
+    if ext in (".ogg", ".opus"):
+        return head.startswith(b"OggS")
+    if ext == ".flac":
+        return head.startswith(b"fLaC")
+    if ext == ".wav":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext == ".m4a":
+        return head[4:8] == b"ftyp"
+    if ext == ".mp3":
+        return head.startswith(b"ID3") or (len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+    return False
+
+
+class RemoveBody(BaseModel):
+    key: str = Field(..., min_length=1, max_length=200)
 
 
 class PlayBody(BaseModel):
@@ -137,9 +186,11 @@ def build_router(ctx: Any) -> APIRouter:
         defaults: dict[str, Any] = {}
         generating = False
         generator_error: str | None = None
+        moved_out: dict[str, Any] | None = None
         try:
             snd = await ctx.core.get("/v1/plugins/sleep/sounds")
             catalog = snd.get("sounds", [])
+            moved_out = snd.get("moved_out") if isinstance(snd.get("moved_out"), dict) else None
             generating = bool(snd.get("generating"))
             if isinstance(snd.get("defaults"), dict):
                 defaults = {
@@ -183,6 +234,7 @@ def build_router(ctx: Any) -> APIRouter:
             "stories": room_stories,
             "story_sizes": STORY_SIZES,
             "sounds": catalog,
+            "moved_out": moved_out,
             "generating": generating,
             "generator_error": generator_error,
             "defaults": defaults,
@@ -473,6 +525,71 @@ def build_router(ctx: Any) -> APIRouter:
         if not target.is_file():
             raise HTTPException(status_code=410, detail="that passage was tidied away")
         return FileResponse(str(target), media_type="audio/ogg")
+
+    # ── A household's own sounds (1.5.0) ───────────────────────────────
+    #
+    # Added from the page instead of dropped into the music library. The
+    # file lands in the sounds folder the core reports (the plugin's own
+    # data folder, on this same host) and the core's catalog scan picks
+    # it up. Device tier, like play: adding a sound is a household action.
+
+    @router.post("/sounds/upload")
+    @device_endpoint
+    async def upload_sound(request: Request, name: str = Query(..., max_length=400)) -> dict[str, Any]:
+        """The request body is the file itself (no form encoding)."""
+        try:
+            snd = await ctx.core.get("/v1/plugins/sleep/sounds")
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 — CoreDown et al. → 503
+            raise HTTPException(status_code=503, detail=f"core service unreachable: {e}")
+        if not snd.get("dir"):
+            raise HTTPException(status_code=503, detail="no sounds folder")
+        builtins = {s["filename"].lower() for s in snd.get("sounds", []) if s.get("builtin")}
+        filename = upload_name(name, builtins)
+        if filename is None:
+            raise HTTPException(
+                status_code=400,
+                detail="that file can't be a sound: use an mp3, ogg, opus, flac, wav or m4a file",
+            )
+        folder = Path(snd["dir"])
+        target = folder / filename
+        key = _norm_key(Path(filename).stem)
+        if target.exists() or any(s.get("key") == key for s in snd.get("sounds", [])):
+            raise HTTPException(status_code=409, detail=f"there's already a sound called {key!r}")
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="that file is over 300 MB")
+        folder.mkdir(parents=True, exist_ok=True)
+        part = folder / f".upload-{secrets.token_hex(8)}.part"
+        size = 0
+        head = b""
+        try:
+            with part.open("wb") as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="that file is over 300 MB")
+                    if len(head) < 16:
+                        head = (head + chunk)[:16]
+                    f.write(chunk)
+            if size == 0 or not looks_like_audio(head, target.suffix):
+                raise HTTPException(status_code=400,
+                                    detail=f"that isn't a {target.suffix.lstrip('.')} audio file")
+            if target.exists():
+                raise HTTPException(status_code=409, detail=f"there's already a sound called {key!r}")
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok=True)
+        log.info("sleep: a sound was added (%d bytes)", size)
+        return {"ok": True, "key": key, "title": Path(filename).stem, "bytes": size}
+
+    @router.post("/sounds/remove")
+    @device_endpoint
+    async def remove_sound(body: RemoveBody, request: Request) -> dict[str, Any]:
+        return await ctx.core.post_admin(
+            "sounds/remove", json=body.model_dump(), request=request
+        )
 
     @router.post("/regenerate")
     async def regenerate(request: Request) -> dict[str, Any]:
