@@ -170,7 +170,11 @@ async def start(
     overwrite ``.text``); on player failure it carries no
     ``music_action`` and no session row is written."""
     cfg = sdk.config
-    uri = sounds.mpd_uri(cfg, sound)
+    try:
+        uri = await sounds.player_url(sdk, room_id, sounds.folder(sdk) / sound.filename)
+    except (RuntimeError, ValueError) as e:   # RelayUnavailable is a RuntimeError
+        log.warning("sleep: no way to play %s in room=%s: %s", sound.key, room_id, e)
+        return Response(text=f"I couldn't reach the music player in the {room_id}.")
 
     resp = await sdk.playback.play_url(
         room_id,
@@ -322,19 +326,24 @@ async def _story_still_playing(
     if state == "stop":
         return not story["writing_done"]
     playing = current.get("file") or ""
-    if playing.startswith(stories.story_uri_prefix(sdk.config, story_id)):
+    path = sounds.file_of(sdk, playing)
+    if path is None:
+        return False
+    if stories.is_story_file(sdk, path, story_id):
         return True
     if story["bed_sound"]:
-        bed = sounds.resolve(sdk.config, sdk.core_config.music_dir, story["bed_sound"])
-        if bed is not None and playing == sounds.mpd_uri(sdk.config, bed):
+        folder = sounds.folder(sdk)
+        bed = sounds.resolve(folder, story["bed_sound"])
+        if bed is not None and path.name == bed.filename and path.parent.name == folder.name:
             if story["writing_done"]:
-                await _story_over_sound_plays_on(sdk, session, story_id, bed)
+                await _story_over_sound_plays_on(sdk, session, story_id, bed, playing)
             return True
     return False
 
 
 async def _story_over_sound_plays_on(
-    sdk: PluginSDK, session: dict[str, Any], story_id: int, bed: sounds.Sound
+    sdk: PluginSDK, session: dict[str, Any], story_id: int, bed: sounds.Sound,
+    uri: str,
 ) -> None:
     """The ending has played and the room is on the sleep sound that was
     under it: the story is over (the page and the history say so now, not
@@ -352,7 +361,7 @@ async def _story_over_sound_plays_on(
                 "title = :title, mpd_uri = :uri, updated_at = NOW() "
                 "WHERE room_id = :room AND active AND sound_key = :story_key"
             ),
-            {"key": bed.key, "title": bed.title, "uri": sounds.mpd_uri(sdk.config, bed),
+            {"key": bed.key, "title": bed.title, "uri": uri,
              "room": session["room_id"], "story_key": session["sound_key"]},
         )
     await stories._update(sdk, story_id, status="done", notify="story")

@@ -1,6 +1,11 @@
-'''The plugin against the REAL cores the houses run: Domovoi 1.4.0 (the
-oldest supported, plugin SDK 1.11), core main, and next/1.5.0 (SDK 1.18
-today). Two houses follow main, so a plugin must keep working there.
+'''The plugin against the REAL cores the houses run: Domovoi 1.4.0 (plugin
+SDK 1.11), core main, next/1.5.0 and the checkout's own HEAD.
+
+Since 1.5.0 the plugin needs SDK 1.21 (``playback.relay_file``: the sounds
+live in the plugin's own folder, not the music library). A core older
+than that must refuse it cleanly at install, with its own "targets a
+different Domovoi release" message, and never half-load it; a core that
+has it must load it and pass the suite.
 
 Each case runs this plugin's own manifest, loader and handler tests in a
 subprocess whose import path puts that core first, so what that core's
@@ -29,6 +34,7 @@ from tests.conftest import PLUGIN_ROOT
 CORE_REPO = Path(os.environ.get("DOMOVOI_CORE_REPO", PLUGIN_ROOT.parent / "domovoi"))
 MAIN_REF = os.environ.get("DOMOVOI_CORE_MAIN_REF", "origin/main")
 NEXT_REF = os.environ.get("DOMOVOI_CORE_NEXT_REF", "origin/next/1.5.0")
+HEAD_REF = os.environ.get("DOMOVOI_CORE_HEAD_REF", "HEAD")
 SUITE = ["tests/test_manifest.py", "tests/test_plugin_load.py", "tests/test_handler.py", "tests/test_route_tiers.py"]
 
 PROBE = r"""
@@ -36,8 +42,13 @@ import sys
 from pathlib import Path
 import domovoi.sdk as sdk
 from domovoi.plugins_runtime.manifest import parse_manifest_dir
-parse_manifest_dir(Path(sys.argv[1]))
-print("SDK", sdk.API_VERSION)
+print("SDK", sdk.API_VERSION, flush=True)
+try:
+    parse_manifest_dir(Path(sys.argv[1]))
+except Exception as e:
+    print("REFUSED", e)
+else:
+    print("PARSED")
 """
 
 
@@ -109,16 +120,22 @@ def _suite(core: Path, tmp_path: Path) -> str:
     assert probe.returncode == 0, probe.stderr[-2000:]
     version = probe.stdout.split("SDK", 1)[1].split()[0]
     manifest = tomllib.loads((PLUGIN_ROOT / "domovoi-plugin.toml").read_text(encoding="utf-8"))
-    assert _accepts(manifest["plugin"]["domovoi_api"], version), (
-        f"domovoi_api {manifest['plugin']['domovoi_api']!r} refuses SDK {version}")
+    if not _accepts(manifest["plugin"]["domovoi_api"], version):
+        # Too old for this plugin: refused at the manifest, with the
+        # core's own words, before anything of it is loaded.
+        assert "REFUSED" in probe.stdout, probe.stdout
+        assert "different Domovoi release" in probe.stdout, probe.stdout
+        return probe.stdout
+    assert "PARSED" in probe.stdout, probe.stdout
     r = _run(core, ["-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
                     "--rootdir", str(PLUGIN_ROOT), *SUITE], tmp_path)
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
     return probe.stdout + r.stdout
 
 
-@pytest.mark.parametrize("ref", ["v1.4.0", MAIN_REF, NEXT_REF])
-def test_installs_loads_and_answers_on_each_core(ref, tmp_path_factory, tmp_path) -> None:
+@pytest.mark.parametrize("ref", ["v1.4.0", MAIN_REF, NEXT_REF, HEAD_REF])
+def test_installs_or_is_refused_cleanly_on_each_core(ref, tmp_path_factory, tmp_path) -> None:
     out = _suite(_core_at(ref, tmp_path_factory), tmp_path)
     if ref == "v1.4.0":
         assert "SDK 1.11.0" in out      # really the old core, not the venv's
+        assert "REFUSED" in out         # 1.5.0 needs SDK 1.21

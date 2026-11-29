@@ -426,7 +426,6 @@ def _rain(h: _Hop, heavy: float = 1.0):
 
 
 def _thunderstorm(h: _Hop):
-    import numpy as np
 
     bed, ev, _ = _rain(h, heavy=1.5)
     for _ in range(int(h.rng.poisson(0.9))):
@@ -585,7 +584,6 @@ def _campfire(h: _Hop):
 
 
 def _stream(h: _Hop):
-    import numpy as np
 
     nb = h.n + h.nf
     t = h.times(nb)

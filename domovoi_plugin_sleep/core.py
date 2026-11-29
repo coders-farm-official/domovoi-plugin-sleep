@@ -8,11 +8,12 @@ Wires, in order:
 * the SleepHandler at band 275 (play / stop / list by voice);
 * the timer poll worker (timer enforcement + session reconciliation);
 * the story writer poll worker (Storytime: stories.py);
-* the ``sleep_generator`` startup hook — renders any missing/drifted
-  sound files with ffmpeg and tells every room player to rescan. First
-  run takes a few minutes (5 sounds x file_length); the handler answers
-  honestly ("not generated yet") until it lands. Fully offline, so no
-  ``requires_online``;
+* the ``sleep_generator`` startup hook — moves anything still in the
+  music library's old sounds folder out (once, on the upgrade to 1.5.0),
+  then renders any missing/drifted sound files into the plugin's data
+  folder. First run takes a few minutes (11 sounds x file_length); the
+  handler answers honestly ("not generated yet") until it lands. Fully
+  offline, so no ``requires_online``;
 * the core HTTP router (``/v1/plugins/sleep/...``) — play/stop are
   daily-use ``device_endpoint`` actions (the household token any paired
   browser, phone or satellite sends, or an admin Bearer — the same tier
@@ -74,15 +75,15 @@ def register(ctx: Any) -> None:
             return
         sdk.state["regen_running"] = True
         try:
+            await _move_out_of_music(sdk)
             generated = await sounds.generate_builtins(
-                sdk.config, sdk.core_config.music_dir
+                sdk.config, sounds.folder(sdk)
             )
         finally:
             sdk.state["regen_running"] = False
         if generated:
             log.info("sleep: generated %d sound(s): %s",
                      len(generated), ", ".join(generated))
-            await sdk.playback.update_library_all_rooms()
 
     ctx.add_startup_hook(
         _generate, name="sleep_generator", after="core.db_ready",
@@ -92,6 +93,22 @@ def register(ctx: Any) -> None:
     ctx.add_router(_build_core_router(sdk))
 
     log.info("sleep plugin registered (band 275, timer worker + generator hook)")
+
+
+async def _move_out_of_music(sdk: PluginSDK) -> None:
+    """The upgrade to 1.5.0: the sounds leave the music library. The
+    room players are told to rescan so the old files leave their
+    databases too."""
+    old = sounds.sounds_dir(sdk.core_config.music_dir, sdk.config.sounds_subdir)
+    moved = await asyncio.to_thread(sounds.move_out_of_music, old, sounds.folder(sdk))
+    if moved["removed"] or moved["moved"]:
+        log.info("sleep: moved out of the music library: %d deleted (rendered "
+                 "again here), %d moved, %d left", moved["removed"],
+                 moved["moved"], moved["left"])
+        sdk.state["moved_out"] = moved
+        await sdk.playback.update_library_all_rooms()
+    elif moved["left"]:
+        sdk.state["moved_out"] = moved
 
 
 # ─── Now-playing matcher ──────────────────────────────────────────────────
@@ -105,12 +122,12 @@ def _make_matcher(sdk: PluginSDK):
         title: str | None = None,
         **_: Any,
     ) -> dict[str, Any] | None:
-        """Attribute a room's playing file to a sleep sound by its
-        folder prefix; enrich from the active session row when one
-        matches. NOTE: this session has the CORE search_path, so the
-        plugin table is schema-qualified."""
-        prefix = f"{sdk.config.sounds_subdir}/"
-        if not mpd_file or not mpd_file.startswith(prefix):
+        """Attribute a room's playing file to a sleep sound: a relay URL
+        for a file in the sounds folder; enrich from the active session
+        row when one matches. NOTE: this session has the CORE
+        search_path, so the plugin table is schema-qualified."""
+        path = sounds.file_of(sdk, mpd_file)
+        if path is None:
             return None
         row = (
             await session.execute(
@@ -125,8 +142,7 @@ def _make_matcher(sdk: PluginSDK):
         return {
             "kind": "sleep",
             "sound": row[1] if row else None,
-            "title": (row[2] if row else None) or title
-                     or mpd_file.removeprefix(prefix),
+            "title": (row[2] if row else None) or title or path.stem,
         }
 
     return match_now_playing
@@ -162,6 +178,10 @@ class StoryBody(BaseModel):
     bed_sound: str | None = None
 
 
+class RemoveBody(BaseModel):
+    key: str = Field(..., min_length=1, max_length=200)
+
+
 class IdeasBody(BaseModel):
     tone: str = "cozy"
     audience: str = "kids"
@@ -176,10 +196,8 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
         """Catalog + the on-disk location. ``dir``/``filename`` exist for
         the web process's browser-stream route (same host, separate
         process — it can read the files but doesn't know MUSIC_DIR)."""
-        cat = sounds.catalog(sdk.config, sdk.core_config.music_dir)
-        folder = sounds.sounds_dir(
-            sdk.core_config.music_dir, sdk.config.sounds_subdir
-        )
+        folder = sounds.folder(sdk)
+        cat = sounds.catalog(folder)
         return {
             "sounds": [
                 {
@@ -192,6 +210,10 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
             ],
             "dir": str(folder),
             "generating": sdk.state.get("regen_running", False),
+            # What the upgrade to 1.5.0 did with the old folder in the
+            # music library (None when there was nothing to do).
+            "moved_out": sdk.state.get("moved_out"),
+            "max_upload_bytes": sounds.MAX_UPLOAD_BYTES,
             # The page's two settings, so the dashboard's overview needs no
             # session read to show them (``/state`` is device tier).
             "defaults": {
@@ -199,6 +221,16 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
                 "file_length_min": int(sdk.config.file_length_min),
             },
         }
+
+    @router.post("/sounds/remove")
+    @device_endpoint        # a household's own sound, added from the page
+    async def remove_sound(body: RemoveBody):
+        """Delete a sound a person added (never a built-in). A room
+        playing it keeps going to the end of its relay; the next play
+        finds it gone."""
+        if not sounds.remove_own(sounds.folder(sdk), body.key):
+            raise HTTPException(status_code=404, detail=f"no added sound {body.key!r}")
+        return {"ok": True, "key": body.key}
 
     @router.get("/state")
     @device_endpoint        # who is asleep in which room, and until when
@@ -216,7 +248,7 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
     @router.post("/play")
     @device_endpoint        # daily household action: the household token
     async def play(body: PlayBody):
-        sound = sounds.resolve(sdk.config, sdk.core_config.music_dir, body.sound)
+        sound = sounds.resolve(sounds.folder(sdk), body.sound)
         if sound is None:
             raise HTTPException(status_code=404, detail=f"unknown sound {body.sound!r}")
         resp = await sessions.start(
@@ -293,16 +325,11 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
         async def _run() -> None:
             sdk.state["regen_running"] = True
             try:
-                folder = sounds.sounds_dir(
-                    sdk.core_config.music_dir, sdk.config.sounds_subdir
-                )
+                folder = sounds.folder(sdk)
                 sidecar = folder / sounds.SIDECAR_NAME
                 if sidecar.exists():
                     sidecar.unlink()
-                await sounds.generate_builtins(
-                    sdk.config, sdk.core_config.music_dir
-                )
-                await sdk.playback.update_library_all_rooms()
+                await sounds.generate_builtins(sdk.config, folder)
             except Exception:  # noqa: BLE001 — background isolation
                 log.exception("sleep: regeneration failed")
             finally:
@@ -317,5 +344,8 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
 def _session_payload(row: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in row.items():
+        if k == "mpd_uri":
+            continue                 # a relay URL: the room's player's own
+
         out[k] = v.isoformat() if hasattr(v, "isoformat") else v
     return out

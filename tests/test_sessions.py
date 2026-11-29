@@ -42,8 +42,13 @@ async def test_start_records_session_and_plays(live_sdk):
     )
     assert resp.music_action == "start"
 
-    play = live_sdk.playback.calls[0]
-    assert play["stream_url"] == "Ambient sounds/brown-noise.ogg"
+    relayed, play = live_sdk.playback.calls[:2]
+    # The room's player gets a relay URL for the file in the plugin's own
+    # folder, never a music-library path (1.5.0).
+    assert relayed == {"action": "relay_file", "room_id": "bedroom",
+                       "path": str((sounds.folder(live_sdk) / "brown-noise.ogg").resolve())}
+    assert "/v1/player-relay/" in play["stream_url"]
+    assert live_sdk.playback.relay_target(play["stream_url"]) == relayed["path"]
     assert play["title"] == "Brown noise"
     assert play["source"] == "sleep"
 
@@ -175,7 +180,7 @@ async def test_enforce_keeps_handshake_pause(live_sdk):
     clients = wire_fake_mpd(live_sdk)
     await sessions.start(live_sdk, room_id="bedroom", sound=BROWN, timer_min=0)
     clients["bedroom"].program(
-        state="pause", current={"file": "Ambient sounds/brown-noise.ogg"}
+        state="pause", current={"file": (await sessions.active_session(live_sdk, "bedroom"))["mpd_uri"]}
     )
 
     await sessions.enforce(live_sdk)
@@ -192,3 +197,15 @@ async def test_enforce_survives_unreachable_player(live_sdk):
 
     await sessions.enforce(live_sdk)
     assert len(await sessions.active_sessions(live_sdk)) == 1
+
+
+async def test_start_in_a_room_with_no_player_says_so(live_sdk, monkeypatch):
+    from domovoi.sdk import RelayUnavailable
+
+    async def no_player(room_id, path):
+        raise RelayUnavailable("no player yet")
+
+    monkeypatch.setattr(live_sdk.playback, "relay_file", no_player)
+    resp = await sessions.start(live_sdk, room_id="attic", sound=BROWN, timer_min=None)
+    assert resp.music_action is None and "attic" in resp.text
+    assert await sessions.active_sessions(live_sdk) == []

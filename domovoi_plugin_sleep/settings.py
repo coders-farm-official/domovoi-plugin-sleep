@@ -21,9 +21,9 @@ class SleepSettings(BaseSettings):
     )
 
     # ── Sounds ──────────────────────────────────────────────────────────
-    # Subfolder of the music library the generated files live in. The
-    # per-room players only see the music library, which is why the
-    # files live there and not in the plugin data dir.
+    # Where in the music library the sounds lived before 1.5.0: emptied
+    # once on the upgrade (sounds.move_out_of_music). The sounds now live
+    # in the plugin's own data folder and play through the core's relay.
     sounds_subdir: str = "Ambient sounds"
     # Length of each generated file, minutes. Also the hard ceiling on a
     # session: MPD simply reaches the end of the file and stops, so a
@@ -50,10 +50,11 @@ class SleepSettings(BaseSettings):
 
 SLEEP_FIELDSPECS: list[FieldSpec] = [
     FieldSpec(
-        name="sounds_subdir", label="Sounds folder",
-        help="Subfolder of the music library holding the generated sounds. "
-             "Drop your own audio files there (real rain, a box fan) and "
-             "they become voice-addressable by filename.",
+        name="sounds_subdir", label="Old sounds folder",
+        help="The folder in your music library the sounds lived in before "
+             "Sleep 1.5.0. Sleep empties it once on the upgrade: your own "
+             "recordings and stories move into Sleep's own folder, its "
+             "renders are made again there. Add new sounds from the Sleep page.",
         group="Sounds", kind="text", tier="restart",
     ),
     FieldSpec(

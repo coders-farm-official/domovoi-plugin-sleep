@@ -7,15 +7,17 @@
 [plugin]
 slug = "sleep"
 name = "Sleep Sounds"
-version = "1.4.1"
+version = "1.5.0"
 publisher = "Coders Farm"
 license = "MIT"
-description = "Per-room sleep sounds, synthesized locally (white / pink / brown noise, soft fan, ocean swells, plus procedurally generated rain, thunderstorm, wind, crickets, campfire, and stream) — no downloads, no accounts, works fully offline. 'Play rain sounds in the bedroom for 45 minutes' fades out and stops on its own; drop your own recordings into the sounds folder to add more. Storytime: 'tell a huge bedtime story about otters in the kids room' — an AI story, written by the house's own model as it plays, read in the room's voice for as long as you ask."
+description = "Per-room sleep sounds, synthesized locally (white, pink and brown noise, plus ocean waves, rain, thunderstorm, wind, a stream, a soft fan, crickets and a campfire, each built from its own parts) — no downloads, no accounts, works fully offline. 'Play rain sounds in the bedroom for 45 minutes' fades out and stops on its own; add your own recordings from the Sleep page. Nothing lands in your music library. Storytime: 'tell a huge bedtime story about otters in the kids room' — an AI story, written by the house's own model as it plays, read in the room's voice for as long as you ask."
 homepage = "https://github.com/coders-farm-official/domovoi-plugin-sleep"
 # 1.3: @device_endpoint (play/stop take the household token).
 # 1.9: speech.render (Storytime reads in the room's voice) and
 #      core_config.ollama_url / ollama_model (the house Q&A model).
-domovoi_api = ">=1.9,<2.0"
+# 1.21: playback.relay_file — the sounds and stories live in the
+#       plugin's own data folder, not the music library (Sleep 1.5.0).
+domovoi_api = ">=1.21,<2.0"
 
 [entry_points]
 core = "domovoi_plugin_sleep.core"
@@ -76,9 +78,10 @@ subprocess = true
 filesystem_outside_data = true
 warnings = [
   "Runs ffmpeg on your machine to synthesize the sound files (one-time, a few seconds per sound; regenerated only when settings change).",
-  "Writes the generated sound files into a subfolder of your music library (default 'Ambient sounds', roughly 30 MB per hour per sound) so the per-room players can play them.",
+  "Keeps the generated sounds, stories and recordings you add in its own data folder (roughly 30 MB per hour per sound); rooms play them through Domovoi's relay, so none of it shows up in your music.",
+  "On the upgrade from 1.4, empties the 'Ambient sounds' folder it used in your music library once: its own renders are deleted, your recordings and stories move into its own folder, anything else is left where it is.",
   "Needs no network at all — nothing is downloaded and nothing leaves your machine.",
-  "Storytime uses this Domovoi's own AI model (Ollama, on this machine) to write stories and writes their audio next to the sleep sounds; finished stories' audio files are deleted after 12 hours, and their text and history entry after 30 days. Nothing is sent anywhere.",
+  "Storytime uses this Domovoi's own AI model (Ollama, on this machine) to write stories and writes their audio next to the sleep sounds, in its own folder; finished stories' audio files are deleted after 12 hours, and their text and history entry after 30 days. Nothing is sent anywhere.",
 ]
 
 [web]
