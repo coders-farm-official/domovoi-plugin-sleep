@@ -291,3 +291,79 @@ async def test_snapshot_shape_is_diff_stable() -> None:
         snap2 = await web_mod.snapshot_sessions(s)
     assert snap1 == snap2
     assert snap1["sessions"][0]["room_id"] == "bedroom"
+
+
+# ─── a household's own sounds (1.5.0) ────────────────────────────────────
+
+OGG = b"OggS" + b"\0" * 200
+
+
+def _upload(client, name: str, body: bytes):
+    return client.post("/api/plugins/sleep/sounds/upload", params={"name": name}, content=body)
+
+
+def test_an_added_sound_lands_in_the_sounds_folder(web_client, tmp_path) -> None:
+    ctx, client = web_client
+    ctx.core.sounds_payload = _sounds_payload(tmp_path)
+    r = _upload(client, "Rain On Tent.ogg", OGG)
+    assert r.status_code == 200, r.text
+    assert r.json()["key"] == "rain on tent"
+    assert (tmp_path / "Rain On Tent.ogg").read_bytes() == OGG
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".upload-")]
+
+
+@pytest.mark.parametrize(
+    "name, body, status",
+    [
+        ("notes.txt", OGG, 400),                 # not an audio type
+        ("brown-noise.ogg", OGG, 400),           # a built-in's file
+        ("fake.ogg", b"<html>not audio</html>", 400),
+        ("fake.mp3", OGG, 400),                  # bytes don't match the name
+        ("empty.ogg", b"", 400),
+    ],
+)
+def test_what_isnt_a_sound_is_refused_and_leaves_nothing(web_client, tmp_path, name, body, status) -> None:
+    ctx, client = web_client
+    ctx.core.sounds_payload = _sounds_payload(tmp_path)
+    assert _upload(client, name, body).status_code == status
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+def test_a_name_already_taken_is_409(web_client, tmp_path) -> None:
+    ctx, client = web_client
+    ctx.core.sounds_payload = _sounds_payload(tmp_path)
+    assert _upload(client, "box fan.ogg", OGG).status_code == 200
+    assert _upload(client, "box fan.ogg", OGG).status_code == 409
+    assert _upload(client, "Brown Noise.ogg", OGG).status_code == 409   # the key is taken
+
+
+def test_a_path_in_the_name_is_dropped(web_client, tmp_path) -> None:
+    ctx, client = web_client
+    inside = tmp_path / "sounds"
+    ctx.core.sounds_payload = _sounds_payload(inside)
+    assert _upload(client, "../../evil.ogg", OGG).status_code == 200
+    assert (inside / "evil.ogg").exists() and not (tmp_path / "evil.ogg").exists()
+
+
+def test_an_oversized_sound_is_413(web_client, tmp_path, monkeypatch) -> None:
+    ctx, client = web_client
+    ctx.core.sounds_payload = _sounds_payload(tmp_path)
+    monkeypatch.setattr(web_mod, "MAX_UPLOAD_BYTES", 100)
+    assert _upload(client, "big.ogg", OGG).status_code == 413
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_remove_is_forwarded_to_the_core(web_client) -> None:
+    ctx, client = web_client
+    r = client.post("/api/plugins/sleep/sounds/remove", json={"key": "box fan"})
+    assert r.status_code == 200
+    assert ctx.core.posts[-1] == ("sounds/remove", {"key": "box fan"}, True)
+
+
+@pytest.mark.parametrize("raw", ["Rain On Tent.mp3", "C:/Users/alex/Music/box fan.ogg",
+                                 "../x.flac", ".hidden.mp3", "rain.ogg", "!!!.mp3", "a.txt"])
+def test_the_web_name_rules_match_the_core_sides(raw) -> None:
+    from domovoi_plugin_sleep import sounds
+
+    assert web_mod.upload_name(raw, sounds.builtin_files()) == sounds.upload_name(raw)
+    assert web_mod.MAX_UPLOAD_BYTES == sounds.MAX_UPLOAD_BYTES

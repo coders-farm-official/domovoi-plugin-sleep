@@ -76,7 +76,7 @@ async def test_a_failing_dispatch_does_not_fail_the_action(stub_sdk):
 
 @pytest.fixture
 def client(live_sdk, monkeypatch):
-    monkeypatch.setattr(sounds, "resolve", lambda cfg, music_dir, spoken: BROWN)
+    monkeypatch.setattr(sounds, "resolve", lambda folder, spoken: BROWN)
     app = FastAPI()
     app.include_router(
         core_mod._build_core_router(live_sdk), prefix="/v1/plugins/sleep"

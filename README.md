@@ -6,14 +6,30 @@ per-room sleep sounds. Published by Coders Farm, MIT licensed.
 > "play rain sounds in the bedroom for 45 minutes"
 
 The sounds come from **nowhere**: they're synthesized locally. ffmpeg's
-noise generator makes the abstract five (white / pink / brown noise,
-soft fan, ocean swells), and a numpy DSP renderer makes the natural six
-the way white-noise apps actually do — **rain** (droplet transients
-over a patter bed), **thunderstorm** (rain plus long low rumbles),
-**wind** (a slow gusting envelope), **crickets** (pulsed ~4.5 kHz
-chirps), **campfire** (crackle and pops over a warm rumble), and
-**stream** (independently burbling midband layers). No downloads, no
-accounts, no licensing, fully offline, forever. Timers fade the sound
+noise generator makes the three plain noises (white / pink / brown),
+and a numpy renderer builds eight more from their own parts — a noise
+bed, the events you notice, and steady tones — so each sounds like
+itself:
+
+* **ocean** — individual waves, never on a fixed beat, that build,
+  brighten, crash into foam and fizz back out;
+* **rain** — a soft patter, drops you can pick out, roof drips with
+  their own rhythm, and a shower that comes and goes;
+* **thunderstorm** — heavier rain and rolling thunder, sometimes
+  distant, sometimes a close crack, kept gentle enough to sleep through;
+* **wind** — real lulls and gusts, a whistle that rises with the gust,
+  leaves at the peaks;
+* **stream** — hundreds of tiny rising-pitch bubbles a second over a
+  light wash;
+* **soft fan** — airy noise, a soft blade flutter, a quiet motor hum and
+  a slow oscillating sweep;
+* **crickets** — a few crickets, each with its own steady rhythm, pitch
+  and place, over a faint distant chorus;
+* **campfire** — crackle in little bursts, pops and the odd hiss of sap.
+
+Every sound plays at the same loudness, so switching sounds never jumps
+the volume. No downloads, no accounts, no licensing, fully offline,
+forever. Timers fade the sound
 out gently, every file ends on its own as a fail-safe, and each room
 runs independently through its own player.
 
@@ -29,10 +45,15 @@ runs independently through its own player.
   down (default 20 s) so the stop never startles anyone, then restores
   the level. Timers live in the database: a core restart mid-nap
   changes nothing.
-* **Your own sounds** — drop any audio file into the sounds folder
-  (default `Ambient sounds/` inside your music library) and it becomes
+* **Your own sounds** — add a recording from the Sleep page (**add a
+  sound**: mp3, ogg, opus, flac, wav or m4a, up to 300 MB) and it becomes
   voice-addressable by its filename: `rain on tent.mp3` → *"play rain
-  on tent sounds"*.
+  on tent sounds"*. Remove it there too.
+* **Nothing lands in your music** — since 1.5.0 the sounds, stories and
+  your added recordings live in the plugin's own folder
+  (`~/.domovoi/plugins/data/sleep/sounds/`), and each room's player plays
+  them through Domovoi's relay. They never show up on the Music page or
+  in a search.
 
 ## Storytime
 
@@ -56,10 +77,10 @@ Near the end the story slows down, and it lands a sleepy ending on time.
   optional sleep sound underneath, and the room — or this browser.
 * **A sleep sound underneath** — mixed under the voice, and it keeps
   playing after the story ends until the default sleep timer runs out.
-* **Needs** Domovoi 1.9+ (SDK `speech.render`) and the household's AI
-  features on. Nothing leaves the machine. Passages are written next to
-  the sleep sounds (`Ambient sounds/Stories/`) and their audio is deleted
-  12 hours after the story ends.
+* **Needs** the household's AI features on. Nothing leaves the machine.
+  Passages are written next to the sleep sounds (`sounds/Stories/` in the
+  plugin's own folder) and their audio is deleted 12 hours after the
+  story ends.
 * **Story history** — the Sleep page lists the stories told in the last
   30 days, newest first, loading more as you scroll: the title, what it
   was about, the room (or "in a browser"), when, how long it ran and how
@@ -76,7 +97,9 @@ Dashboard → **Plugins** → install, then either:
 * **GitHub URL** — `https://github.com/coders-farm-official/domovoi-plugin-sleep`
 * **Zip upload** — build one with `domovoi plugin pack .` from this directory
 
-Requirements: `ffmpeg` on PATH (Domovoi installs already have it — the
+Requirements: Domovoi with plugin SDK **1.21** or newer (Sleep 1.5.0
+plays its own files through `playback.relay_file`; an older Domovoi
+refuses the install and keeps running Sleep 1.4.x), `ffmpeg` on PATH (Domovoi installs already have it — the
 radio plugin requires it too) and `numpy` (pinned to the exact version
 in Domovoi's core `requirements.lock`, which the bundled radio plugin
 pins too, so nothing new actually installs). **No network.**
@@ -87,9 +110,9 @@ Files are re-rendered only when generation settings change. Rendering
 briefly uses ~300 MB of temp disk per natural sound (a WAV that is
 encoded to OGG and deleted).
 
-Prefer AI-generated or recorded textures? Generate them anywhere (e.g.
-Google's MusicFX / Lyria in AI Studio), download, and drop the files
-into the sounds folder — they become voice-addressable by filename. The
+Prefer AI-generated or recorded textures? Make them anywhere, download,
+and add them from the Sleep page — they become voice-addressable by
+filename. The
 plugin itself ships only what it synthesizes, so its zero-network,
 zero-licensing story stays intact.
 
@@ -97,7 +120,7 @@ zero-licensing story stays intact.
 
 | Setting | Default | Notes |
 |---|---|---|
-| Sounds folder | `Ambient sounds` | Subfolder of the music library (the per-room players only see the music library). |
+| Old sounds folder | `Ambient sounds` | Where in the music library the sounds lived before 1.5.0. On the upgrade, Sleep empties it once: its own renders are deleted (rendered again in its own folder), your recordings and stories move over, anything else stays. |
 | Sound length | `60` min | Also the hard ceiling on any session — the file simply ends. ~30 MB per hour per sound. |
 | Default sleep timer | `45` min | Used when no duration is spoken. 0 = play to file end. |
 | Fade-out | `20` s | Volume ramp before a timed stop. |
@@ -124,9 +147,8 @@ zero-licensing story stays intact.
   belongs to the music handler at 300; "play 97.5 fm" still belongs to
   radio at 280. A song literally titled "Ocean Sounds" is claimed by
   this plugin — say "play the song ocean sounds" to route it to music.
-* Uninstall-purge removes the plugin's data; the generated files in
-  your music library are yours — delete the `Ambient sounds` folder if
-  you want them gone.
+* Uninstall-purge removes the plugin's data, sounds and added
+  recordings included (they live in its own folder).
 * Who can do what: playing and stopping a sound, and READING the active
   sessions (the Sleep page's overview, the core's `/state`), take a
   paired device — the household token or an admin session. A session

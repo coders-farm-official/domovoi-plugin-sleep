@@ -106,7 +106,7 @@ async def _texts(story_id: int) -> list[str]:
 # ─── retention ────────────────────────────────────────────────────────────
 
 def _write_files(sdk, story_id: int, n: int) -> list:
-    folder = stories.stories_dir(sdk.config, sdk.core_config.music_dir)
+    folder = stories.stories_dir(sdk)
     folder.mkdir(parents=True, exist_ok=True)
     out = []
     for i in range(1, n + 1):
