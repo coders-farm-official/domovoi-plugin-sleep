@@ -43,6 +43,7 @@ class _RecordingCore:
         self.status_payload: dict = {"startup_hooks": []}
         self.plugin_routes_gone = False
         self.reads: list[tuple[str, str, dict]] = []  # (method, path, headers)
+        self.files_payload: dict | None = None       # the household read only
 
     async def _request(self, method: str, path: str, *, params=None, json_body=None,
                        headers=None):
@@ -60,7 +61,7 @@ class _RecordingCore:
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="Not Found")
         if path.endswith("/sounds/files"):
-            return self.sounds_payload or {"sounds": []}
+            return self.files_payload or self.sounds_payload or {"sounds": []}
         if path.endswith("/sounds"):
             return self.sounds_payload or {
                 "sounds": [{"key": "brown noise", "title": "Brown noise",
@@ -138,6 +139,29 @@ def test_overview_reads_rooms_sessions_and_core(web_client) -> None:
     (session,) = [s for s in body["sessions"] if s["room_id"] == "bedroom"]
     assert session["sound_key"] == "brown noise"
     assert session["stop_at"]                    # ISO timestamp, not a countdown
+
+
+@requires_db
+def test_overview_lists_added_recordings_from_the_household_read(web_client) -> None:
+    """The open list has the built-ins only; the overview (a household
+    read) gets the household's own recordings from the core's household
+    read, as the caller, and passes no file names on."""
+    import asyncio
+    asyncio.run(_seed())
+
+    ctx, client = web_client
+    ctx.core.files_payload = {"dir": "/srv/x", "sounds": [
+        {"key": "brown noise", "title": "Brown noise", "builtin": True,
+         "filename": "brown-noise.ogg"},
+        {"key": "grandma reading", "title": "Grandma reading", "builtin": False,
+         "filename": "Grandma reading.mp3"},
+    ]}
+    resp = client.get("/api/plugins/sleep/overview", headers={"X-Device-Token": "t"})
+    assert resp.status_code == 200
+    sounds = resp.json()["sounds"]
+    assert {"key": "grandma reading", "title": "Grandma reading", "builtin": False} in sounds
+    assert "filename" not in str(sounds) and "/srv/x" not in resp.text
+    assert ctx.core.reads[-1][2]["x-device-token"] == "t"
 
 
 @requires_db

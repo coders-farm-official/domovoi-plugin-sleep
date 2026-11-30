@@ -218,11 +218,18 @@ def test_the_open_catalog_names_no_file_or_folder(stub_sdk) -> None:
     app.include_router(core_mod._build_core_router(stub_sdk), prefix="/v1/plugins/sleep")
     from conftest import seed_sound_files
 
-    seed_sound_files(stub_sdk.data_dir)
+    folder = seed_sound_files(stub_sdk.data_dir)
+    (folder / "Grandma reading.mp3").write_bytes(b"ID3")
     body = TestClient(app).get("/v1/plugins/sleep/sounds").json()
     assert body["sounds"] and "dir" not in body
     assert all("filename" not in s for s in body["sounds"])
     assert str(stub_sdk.data_dir) not in str(body)
+    # A household's own recordings are named only in the household read.
+    assert all(s["builtin"] for s in body["sounds"])
+    assert "grandma" not in str(body).lower()
+    files = TestClient(app).get("/v1/plugins/sleep/sounds/files").json()
+    assert {"key": "grandma reading", "title": "Grandma reading", "builtin": False,
+            "filename": "Grandma reading.mp3"} in files["sounds"]
 
 
 @pytest.mark.parametrize("path", [
@@ -320,10 +327,11 @@ def test_the_overview_answers_a_paired_device(household, credential) -> None:
     body = resp.json()
     assert body["sessions"] == [] and body["core_online"] is True
     # The defaults come with the catalog now: the overview never needs the
-    # core's (device-tier) session read, so the web hop holds no credential
-    # it would have to forward.
+    # core's (device-tier) session read.
     assert body["defaults"] == {"default_timer_min": 45, "file_length_min": 60}
-    assert ctx.core.gets == ["/v1/plugins/sleep/sounds"]
+    # The open list (built-ins), then the household read for the
+    # household's own recordings, asked for as this caller.
+    assert ctx.core.gets == ["/v1/plugins/sleep/sounds", "/v1/plugins/sleep/sounds/files"]
 
 
 def test_the_core_session_read_refuses_an_anonymous_caller(household) -> None:

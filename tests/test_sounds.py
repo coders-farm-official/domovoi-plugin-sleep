@@ -218,10 +218,7 @@ def test_a_linked_folder_is_left_alone(tmp_path):
     (target / sounds.SIDECAR_NAME).write_text("{}")
     (target / "Whale Song.mp3").write_bytes(b"theirs")
     link = music / "Ambient sounds"
-    try:
-        link.symlink_to(target, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip("this system can't make a folder link")
+    _link_folder(link, target)
     out = sounds.move_out_of_music(link, _folder(tmp_path), str(music))
     assert out == {"removed": 0, "moved": 0, "left": 0}
     assert (target / "Whale Song.mp3").exists()
@@ -305,3 +302,74 @@ async def test_generate_leaves_user_files_alone(tmp_path, fake_ffmpeg):
     (folder / "my rain.mp3").write_bytes(b"precious")
     await sounds.generate_builtins(cfg, _folder(tmp_path))
     assert (folder / "my rain.mp3").read_bytes() == b"precious"
+
+
+def _link_folder(link, target):
+    """A folder link: a symlink, or on Windows without the right to make
+    one, a junction. Skips the test when neither can be made."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    try:
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    except (ImportError, OSError, AttributeError):
+        pytest.skip("this system can't make a folder link")
+
+
+def test_a_linked_stories_folder_is_left_alone(tmp_path):
+    music = tmp_path / "music"
+    old = music / "Ambient sounds"
+    old.mkdir(parents=True)
+    (old / sounds.SIDECAR_NAME).write_text("{}")
+    theirs = tmp_path / "theirs"
+    theirs.mkdir()
+    (theirs / "Wedding.mp3").write_bytes(b"theirs")
+    (theirs / "draft.tmp").write_bytes(b"theirs too")
+    _link_folder(old / "Stories", theirs)
+    new = _folder(tmp_path)
+    sounds.move_out_of_music(old, new, str(music))
+    assert (theirs / "Wedding.mp3").read_bytes() == b"theirs"
+    assert (theirs / "draft.tmp").exists()
+    assert not (new / "Stories" / "Wedding.mp3").exists()
+
+
+def test_the_move_runs_once_for_the_plugin(tmp_path):
+    """Done is recorded in the plugin's own data folder: a marker file put
+    back in the music library later can't start the move again."""
+    music = tmp_path / "music"
+    old = music / "Ambient sounds"
+    old.mkdir(parents=True)
+    (old / sounds.SIDECAR_NAME).write_text("{}")
+    (old / "box fan.mp3").write_bytes(b"theirs")
+    new = _folder(tmp_path)
+    done = tmp_path / "data" / sounds.MOVE_DONE_NAME
+    first = sounds.move_out_once(old, new, str(music), done)
+    assert first["moved"] == 1 and done.exists()
+
+    old.mkdir(exist_ok=True)
+    (old / sounds.SIDECAR_NAME).write_text("{}")      # planted again
+    (old / "rain.ogg").write_bytes(b"their own rain")
+    (old / "Whale Song.mp3").write_bytes(b"theirs")
+    assert sounds.move_out_once(old, new, str(music), done) is None
+    assert (old / "rain.ogg").read_bytes() == b"their own rain"
+    assert (old / "Whale Song.mp3").exists()
+
+
+def test_the_move_never_runs_after_this_version_has_rendered(tmp_path):
+    """An install that already moved (its own folder has a render) never
+    runs the move again, even with a marker in the music library."""
+    music = tmp_path / "music"
+    old = music / "Ambient sounds"
+    old.mkdir(parents=True)
+    (old / sounds.SIDECAR_NAME).write_text("{}")
+    (old / "Whale Song.mp3").write_bytes(b"theirs")
+    new = _folder(tmp_path)
+    new.mkdir(parents=True)
+    (new / sounds.SIDECAR_NAME).write_text("{}")
+    done = tmp_path / "data" / sounds.MOVE_DONE_NAME
+    assert sounds.move_out_once(old, new, str(music), done) is None
+    assert (old / "Whale Song.mp3").exists() and done.exists()

@@ -42,6 +42,10 @@ RECIPE_VERSION = 2
 
 SIDECAR_NAME = ".domovoi-sleep.json"
 
+#: In the plugin's own data folder: the move out of the music library
+#: (:func:`move_out_once`) has run, so it never runs again.
+MOVE_DONE_NAME = ".moved-out-of-music.json"
+
 # Extensions we accept as a person's own sounds.
 _AUDIO_EXTS = {".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a"}
 
@@ -400,8 +404,13 @@ def move_out_of_music(old: Path | None, new: Path, music_dir: str | None = None)
         return out
     new.mkdir(parents=True, exist_ok=True)
     builtins = builtin_files()
+    real_old = os.path.realpath(old)
     for sub, dest in ((old, new), (old / STORIES_SUBDIR, new / STORIES_SUBDIR)):
-        if not sub.is_dir():
+        # No links anywhere: a linked (or junctioned) Stories folder is
+        # somebody else's folder and is left alone.
+        if sub.is_symlink() or not sub.is_dir():
+            continue
+        if os.path.realpath(sub) != os.path.join(real_old, *sub.relative_to(old).parts):
             continue
         for path in sorted(sub.iterdir()):
             if not path.is_file() or path.is_symlink() or path.name == SIDECAR_NAME:
@@ -428,8 +437,29 @@ def move_out_of_music(old: Path | None, new: Path, music_dir: str | None = None)
     (old / SIDECAR_NAME).unlink(missing_ok=True)
     out["removed"] += 1
     for sub in (old / STORIES_SUBDIR, old):
+        if sub.is_symlink():
+            continue
         try:
             sub.rmdir()                     # only when empty
         except OSError:
             pass
     return out
+
+
+def move_out_once(old: Path | None, new: Path, music_dir: str | None,
+                  done: Path) -> dict[str, int] | None:
+    """The upgrade's move, at most once for this plugin: skipped when
+    ``done`` (a file in the plugin's own data folder) says it already ran,
+    or when ``new`` already holds a render of this version (the upgrade
+    happened before this check existed). ``done`` is written once the move
+    step has run, whatever it found, so nothing in the music library can
+    start it again. Returns what the move did, or None when skipped."""
+    if done.exists() or (new / SIDECAR_NAME).exists():
+        if not done.exists():
+            done.parent.mkdir(parents=True, exist_ok=True)
+            done.write_text(json.dumps({"skipped": True}), encoding="utf-8")
+        return None
+    moved = move_out_of_music(old, new, music_dir)
+    done.parent.mkdir(parents=True, exist_ok=True)
+    done.write_text(json.dumps(moved), encoding="utf-8")
+    return moved

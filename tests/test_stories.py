@@ -422,6 +422,7 @@ async def test_storytime_needs_the_ai_switch(story_env):
 async def test_a_new_story_ends_the_rooms_old_one(story_env):
     sdk = story_env.sdk
     old = await stories.start(sdk, room_id="bedroom", minutes=10)
+    await stories.tick(sdk)                         # its first passage plays
     await stories.start(sdk, room_id="bedroom", minutes=20)
     assert (await stories.get(sdk, old["id"]))["status"] == "stopped"
 
@@ -662,3 +663,27 @@ async def test_every_other_way_a_story_ends_is_heard(story_env, monkeypatch):
     await stories.tick(sdk)
     assert (await stories.get(sdk, c["id"]))["status"] == "failed"
     assert sdk.realtime.notified
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_story_replaced_while_its_first_passage_is_written_says_nothing(
+        story_env, monkeypatch):
+    """A story replaced before its first passage landed leaves no row; the
+    passage in flight is dropped quietly (no "couldn't start" in a room that
+    just started its new story) and its file goes."""
+    sdk = story_env.sdk
+    old = await stories.start(sdk, room_id="bedroom", minutes=10)
+    real_render = sdk.speech.render
+    replaced = {}
+
+    async def render_then_replace(text_, *, room_id=None):
+        if not replaced:
+            replaced["new"] = await stories.start(sdk, room_id="bedroom", minutes=20)
+        return await real_render(text_, room_id=room_id)
+
+    sdk.speech.render = render_then_replace
+    await stories.tick(sdk)
+    assert await stories.get(sdk, old["id"]) is None
+    assert story_env.announced == []
+    assert not (stories.stories_dir(sdk) / stories.segment_filename(old["id"], 1)).exists()
