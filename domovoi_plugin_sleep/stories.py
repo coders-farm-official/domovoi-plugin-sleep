@@ -91,6 +91,23 @@ HISTORY_DAYS = 30
 STORIES_SUBDIR = "Stories"
 LIVE = ("writing", "playing")
 
+#: Stories being written or played at once, in the whole house. Each one
+#: keeps the house's model and voice busy, so the house tells only so
+#: many at a time. A room tells one story at a time (a new one replaces
+#: the old), so rooms reach this only in a big house.
+MAX_LIVE_STORIES = 6
+#: Of those, stories played in a browser rather than a room.
+MAX_BROWSER_STORIES = 2
+
+TOO_MANY_STORIES = (
+    f"I'm already telling {MAX_LIVE_STORIES} stories around the house. "
+    "Stop one of them, then ask again."
+)
+TOO_MANY_BROWSER_STORIES = (
+    f"{MAX_BROWSER_STORIES} stories are already playing in browsers. "
+    "Stop one of them, then try again."
+)
+
 
 class StoryError(Exception):
     """A story can't start (AI off, no room, bad length) — the text is
@@ -238,6 +255,8 @@ async def start(
             "Storytime needs the AI features, and they're turned off on "
             "this Domovoi."
         )
+    if not getattr(sdk.config, "story_enabled", True):
+        raise StoryError("Storytime is switched off on this Domovoi.")
     minutes = int(minutes)
     if not MIN_MINUTES <= minutes <= MAX_MINUTES:
         raise StoryError(
@@ -252,26 +271,51 @@ async def start(
             raise StoryError(f"I don't have a sound called {bed_sound}.")
         bed_key = bed.key
     premise = re.sub(r"\s+", " ", premise or "").strip()[:500]
-
     if room_id:
-        await _end_room_stories(sdk, room_id)
-    async with sdk.db.session_scope() as s:
-        row = (
-            await s.execute(
-                text(
-                    f"INSERT INTO {SCHEMA}.stories "
-                    "(room_id, premise, tone, audience, minutes, bed_sound) "
-                    "VALUES (:room, :premise, :tone, :aud, :min, :bed) "
-                    f"RETURNING {_COLS}"
-                ),
-                {"room": room_id, "premise": premise, "tone": tone,
-                 "aud": audience, "min": minutes, "bed": bed_key},
-            )
-        ).mappings().first()
-        await sdk.realtime.notify(s, "sessions_changed", "story")
+        await _check_room(sdk, room_id)
+
+    # One start at a time, so two at once can't both pass the count.
+    async with sdk.state.setdefault("story_start_lock", asyncio.Lock()):
+        live = [st for st in await live_stories(sdk)
+                # this room's own story is replaced, not added to
+                if not (room_id and st["room_id"] == room_id)]
+        if room_id is None and sum(
+                1 for st in live if st["room_id"] is None) >= MAX_BROWSER_STORIES:
+            raise StoryError(TOO_MANY_BROWSER_STORIES)
+        if len(live) >= MAX_LIVE_STORIES:
+            raise StoryError(TOO_MANY_STORIES)
+        if room_id:
+            await _end_room_stories(sdk, room_id)
+        async with sdk.db.session_scope() as s:
+            row = (
+                await s.execute(
+                    text(
+                        f"INSERT INTO {SCHEMA}.stories "
+                        "(room_id, premise, tone, audience, minutes, bed_sound) "
+                        "VALUES (:room, :premise, :tone, :aud, :min, :bed) "
+                        f"RETURNING {_COLS}"
+                    ),
+                    {"room": room_id, "premise": premise, "tone": tone,
+                     "aud": audience, "min": minutes, "bed": bed_key},
+                )
+            ).mappings().first()
+            await sdk.realtime.notify(s, "sessions_changed", "story")
     story = dict(row)
     kick(sdk)
     return story
+
+
+async def _check_room(sdk: PluginSDK, room_id: str) -> None:
+    """A story plays only in a room this house has (the core's own check,
+    which also wakes the room's player); a name nobody set up is refused
+    before anything is written."""
+    try:
+        known = await sdk.playback.ensure_room(room_id)
+    except Exception as e:  # noqa: BLE001 - the room lookup itself failed
+        log.warning("storytime: couldn't check room %r: %s", room_id, e)
+        raise StoryError("I couldn't check that room just now. Try again in a minute.")
+    if not known:
+        raise StoryError(f"I don't know a room called {room_id}.")
 
 
 async def stop(sdk: PluginSDK, story_id: int) -> dict[str, Any] | None:
@@ -448,18 +492,23 @@ async def _summarize(sdk: PluginSDK, summary: str, passage: str) -> str:
 
 async def ideas(sdk: PluginSDK, *, tone: str = "cozy", audience: str = "kids",
                 hint: str = "") -> list[str]:
-    """Three story ideas for the page's "surprise me"."""
+    """Three story ideas for the page's "surprise me". One request at a
+    time for the whole house: a second while one is thinking is refused."""
     if not sdk.core_config.ai_features:
         raise StoryError("Storytime needs the AI features, which are turned off.")
-    raw = await generate(
-        sdk,
-        f"Suggest three different bedtime story ideas for "
-        f"{_audience_words(audience)}, {_tone_words(tone)}."
-        + (f" Loosely inspired by: {hint}." if hint.strip() else "")
-        + " One idea per line, each a single sentence of at most 18 words. "
-        "No numbering, no titles, nothing else.",
-        max_tokens=160, temperature=1.0,
-    )
+    lock = sdk.state.setdefault("story_ideas_lock", asyncio.Lock())
+    if lock.locked():
+        raise StoryError("I'm still thinking of ideas. Try again in a moment.")
+    async with lock:
+        raw = await generate(
+            sdk,
+            f"Suggest three different bedtime story ideas for "
+            f"{_audience_words(audience)}, {_tone_words(tone)}."
+            + (f" Loosely inspired by: {hint}." if hint.strip() else "")
+            + " One idea per line, each a single sentence of at most 18 words. "
+            "No numbering, no titles, nothing else.",
+            max_tokens=160, temperature=1.0,
+        )
     out: list[str] = []
     for line in raw.splitlines():
         line = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s*", "", line)

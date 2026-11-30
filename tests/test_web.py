@@ -42,6 +42,14 @@ class _RecordingCore:
         self.sounds_payload: dict | None = None      # override for stream tests
         self.status_payload: dict = {"startup_hooks": []}
         self.plugin_routes_gone = False
+        self.reads: list[tuple[str, str, dict]] = []  # (method, path, headers)
+
+    async def _request(self, method: str, path: str, *, params=None, json_body=None,
+                       headers=None):
+        """The household reads: the web process sends the caller's own
+        credential (web.core_read)."""
+        self.reads.append((method, path, dict(headers or {})))
+        return await self.get(path, params=params)
 
     async def get(self, path: str, *, params=None):
         if self.fail:
@@ -51,6 +59,8 @@ class _RecordingCore:
             # of this plugin's routes are mounted until the restart.
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="Not Found")
+        if path.endswith("/sounds/files"):
+            return self.sounds_payload or {"sounds": []}
         if path.endswith("/sounds"):
             return self.sounds_payload or {
                 "sounds": [{"key": "brown noise", "title": "Brown noise",
@@ -250,6 +260,27 @@ def test_stream_missing_file_409(web_client, tmp_path) -> None:
     ctx.core.sounds_payload = _sounds_payload(tmp_path)   # file never written
     resp = client.get("/api/plugins/sleep/sounds/brown%20noise/stream")
     assert resp.status_code == 409
+
+
+def test_stream_shows_the_core_the_callers_own_credential(web_client, tmp_path) -> None:
+    """The stream routes are household reads: the folder comes from the
+    core's household read, asked for with the caller's credential. A
+    browser's <audio> sends its token in the query; it goes on as the
+    header."""
+    ctx, client = web_client
+    (tmp_path / "brown-noise.ogg").write_bytes(b"OggS fake audio")
+    ctx.core.sounds_payload = _sounds_payload(tmp_path)
+    resp = client.get("/api/plugins/sleep/sounds/brown%20noise/stream",
+                      params={"device_token": "tok-from-the-query"})
+    assert resp.status_code == 200
+    method, path, headers = ctx.core.reads[-1]
+    assert (method, path) == ("GET", "/v1/plugins/sleep/sounds/files")
+    assert headers["x-device-token"] == "tok-from-the-query"
+    client.get("/api/plugins/sleep/sounds/brown%20noise/stream",
+               headers={"X-Device-Token": "tok-in-the-header", "Cookie": "c=1"})
+    _m, _p, headers = ctx.core.reads[-1]
+    assert headers["x-device-token"] == "tok-in-the-header"
+    assert headers["cookie"] == "c=1"
 
 
 def test_stream_core_down_503(web_client) -> None:

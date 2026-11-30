@@ -18,7 +18,8 @@
  *   * GET  /api/plugins/sleep/stories/history[/export] — Story history,
  *     paged by cursor; /stories/{id}/text|export — one story's words / .md
  *   * GET  /api/plugins/sleep/sounds/{key}/stream — browser playback
- *     (the manifest's [[web.player_sources]] route, via usePlayback)
+ *     (the manifest's [[web.player_sources]] route, via usePlayback;
+ *     a household read, so the address carries the household token)
  *   * /ws/state · `sleep.sessions.changed`  — live refetch nudge
  *
  * Countdowns are computed CLIENT-SIDE from each session's fixed
@@ -28,11 +29,19 @@
  * Core-bundle globals used (loaded before any plugin script): React,
  * Card, Button, Icon, Pill, Empty, PageHeader, RoomChip, useToast,
  * apiGet, apiPost, apiFetchRaw, apiErrorText, isAuthFailure, useApiObject,
+ * withDeviceToken,
  * usePagedList, PagedListFooter, usePlayback.
  */
 
 const SLEEP_API = '/api/plugins/sleep';
 const TIMER_PRESETS = [15, 30, 45, 60];   // minutes; 0 = to file end
+
+/* The player's <audio> can't send a header, so the household token
+ * rides in the address (the core bundle's withDeviceToken, as the core's
+ * own images and videos do); the stream routes are household reads. */
+const sleepMediaUrl = (url) => (
+  typeof withDeviceToken === 'function' ? withDeviceToken(url) : url
+);
 
 /* Queue item for the shared browser player (same shape radio builds
  * against its stream proxy). Finite files, so a duration renders a
@@ -44,7 +53,7 @@ const sleepQueueItem = (s, durationSec) => ({
   title: s.title,
   artist: 'Domovoi sleep sounds',
   album: '',
-  src: `${SLEEP_API}/sounds/${encodeURIComponent(s.key)}/stream`,
+  src: sleepMediaUrl(`${SLEEP_API}/sounds/${encodeURIComponent(s.key)}/stream`),
   coverUrl: null,
   durationSec: durationSec || null,
   seekable: true,
@@ -334,7 +343,7 @@ const storyQueueItem = (story, seg) => ({
   title: story.title || 'Bedtime story',
   artist: 'Domovoi storytime',
   album: '',
-  src: seg.src,
+  src: sleepMediaUrl(seg.src),
   coverUrl: null,
   durationSec: seg.duration_sec || null,
   seekable: true,

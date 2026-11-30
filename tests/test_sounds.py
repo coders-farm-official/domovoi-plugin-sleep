@@ -149,7 +149,10 @@ def test_the_old_music_folder_is_emptied_once(tmp_path):
     assert (new / "Rain On Tent.mp3").read_bytes() == b"theirs"
     assert (new / "Stories" / "story-3-001.ogg").read_bytes() == b"passage"
     assert (old / "cover.jpg").exists() and not (old / "Stories").exists()
-    assert sounds.move_out_of_music(old, new) == {"removed": 0, "moved": 0, "left": 1}
+    # Done: the sidecar went last, so the next start leaves the folder be.
+    assert not (old / sounds.SIDECAR_NAME).exists()
+    assert sounds.move_out_of_music(old, new) == {"removed": 0, "moved": 0, "left": 0}
+    assert (old / "cover.jpg").exists()
 
 
 def test_moving_out_never_overwrites_and_tidies_an_empty_folder(tmp_path):
@@ -157,14 +160,83 @@ def test_moving_out_never_overwrites_and_tidies_an_empty_folder(tmp_path):
     old.mkdir(parents=True)
     new = _folder(tmp_path)
     new.mkdir(parents=True)
+    (old / sounds.SIDECAR_NAME).write_text("{}")
     (old / "box fan.mp3").write_bytes(b"old")
     (new / "box fan.mp3").write_bytes(b"new")
     assert sounds.move_out_of_music(old, new)["left"] == 1
     assert (new / "box fan.mp3").read_bytes() == b"new"
-    (old / "box fan.mp3").unlink()
-    sounds.move_out_of_music(old, new)
-    assert not old.exists()                   # empty: gone
+    assert (old / "box fan.mp3").read_bytes() == b"old"
+
+    emptied = tmp_path / "music2" / "Ambient sounds"
+    emptied.mkdir(parents=True)
+    (emptied / sounds.SIDECAR_NAME).write_text("{}")
+    (emptied / "white-noise.ogg").write_bytes(b"old render")
+    sounds.move_out_of_music(emptied, new)
+    assert not emptied.exists()                   # empty: gone
     assert sounds.move_out_of_music(tmp_path / "nowhere", new) == {"removed": 0, "moved": 0, "left": 0}
+
+
+# The folder of that name is only Sleep's when Sleep's sidecar is in it, it
+# is a real folder directly inside the music library, and the setting is a
+# single folder name. Anything else is the household's music: never moved.
+
+def _musics_own(tmp_path):
+    music = tmp_path / "music"
+    old = music / "Ambient sounds"
+    old.mkdir(parents=True)
+    (old / "rain.ogg").write_bytes(b"their own rain")      # a built-in's name
+    (old / "Whale Song.mp3").write_bytes(b"theirs")
+    return music, old
+
+
+def test_a_music_folder_with_the_same_name_is_left_alone(tmp_path):
+    music, old = _musics_own(tmp_path)
+    new = _folder(tmp_path)
+    out = sounds.move_out_of_music(old, new, str(music))
+    assert out == {"removed": 0, "moved": 0, "left": 0}
+    assert (old / "rain.ogg").read_bytes() == b"their own rain"
+    assert (old / "Whale Song.mp3").exists() and not new.exists()
+
+
+def test_a_folder_outside_the_music_library_is_left_alone(tmp_path):
+    music = tmp_path / "music"
+    music.mkdir()
+    elsewhere = tmp_path / "elsewhere" / "Ambient sounds"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / sounds.SIDECAR_NAME).write_text("{}")
+    (elsewhere / "Whale Song.mp3").write_bytes(b"theirs")
+    out = sounds.move_out_of_music(elsewhere, _folder(tmp_path), str(music))
+    assert out == {"removed": 0, "moved": 0, "left": 0}
+    assert (elsewhere / "Whale Song.mp3").exists()
+
+
+def test_a_linked_folder_is_left_alone(tmp_path):
+    music = tmp_path / "music"
+    music.mkdir()
+    target = tmp_path / "theirs"
+    target.mkdir()
+    (target / sounds.SIDECAR_NAME).write_text("{}")
+    (target / "Whale Song.mp3").write_bytes(b"theirs")
+    link = music / "Ambient sounds"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this system can't make a folder link")
+    out = sounds.move_out_of_music(link, _folder(tmp_path), str(music))
+    assert out == {"removed": 0, "moved": 0, "left": 0}
+    assert (target / "Whale Song.mp3").exists()
+
+
+@pytest.mark.parametrize("setting", ["", "   ", ".", "..", "../Music", "a/b", "a\\b",
+                                     "/etc", "C:/Users", "C:stuff"])
+def test_a_setting_that_isnt_one_folder_name_moves_nothing(tmp_path, setting):
+    assert sounds.sounds_dir(str(tmp_path), setting) is None
+    assert sounds.move_out_of_music(None, _folder(tmp_path)) == {
+        "removed": 0, "moved": 0, "left": 0}
+
+
+def test_the_default_setting_is_the_old_folder(tmp_path):
+    assert sounds.sounds_dir(str(tmp_path), "Ambient sounds") == tmp_path / "Ambient sounds"
 
 
 # ─── generation drift ────────────────────────────────────────────────────
