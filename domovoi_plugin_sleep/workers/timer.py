@@ -15,7 +15,7 @@ import logging
 
 from domovoi.sdk import PluginSDK, Worker
 
-from domovoi_plugin_sleep import sessions
+from domovoi_plugin_sleep import sessions, stories
 
 log = logging.getLogger(__name__)
 
@@ -32,3 +32,9 @@ class SleepTimer(Worker):
 
     async def tick(self) -> None:
         await sessions.enforce(self.sdk)
+        # Finished stories are deleted on time even with Storytime off
+        # (its writer, which tidies too, doesn't run then).
+        try:
+            await stories.tidy_if_due(self.sdk)
+        except Exception:  # never in the way of a timer
+            log.exception("sleep: tidying finished stories failed")

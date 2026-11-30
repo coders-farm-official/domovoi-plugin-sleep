@@ -216,7 +216,7 @@ def build_router(ctx: Any) -> APIRouter:
     # The page reads it with the household token like every other read.
     @router.get("/overview")
     @device_endpoint
-    async def overview() -> dict[str, Any]:
+    async def overview(request: Request) -> dict[str, Any]:
         """Rooms + active sessions from the DB; catalog + defaults from
         the core (its failure degrades to core_online=false with an
         empty catalog — the page still renders rooms and sessions)."""
@@ -241,6 +241,9 @@ def build_router(ctx: Any) -> APIRouter:
         try:
             snd = await ctx.core.get("/v1/plugins/sleep/sounds")
             catalog = snd.get("sounds", [])
+            # The open list has the built-ins only; the household's own
+            # recordings come from the household read, as this caller.
+            catalog = await _full_catalog(request) or catalog
             moved_out = snd.get("moved_out") if isinstance(snd.get("moved_out"), dict) else None
             generating = bool(snd.get("generating"))
             if isinstance(snd.get("defaults"), dict):
@@ -292,6 +295,23 @@ def build_router(ctx: Any) -> APIRouter:
             "core_online": core_online,
             "waiting_for_restart": waiting_for_restart,
         }
+
+    async def _full_catalog(request: Request) -> list[dict[str, Any]] | None:
+        """Every sound, added recordings included (key, title, built-in),
+        or None when the household read doesn't answer."""
+        try:
+            files = await core_read(ctx.core, SOUND_FILES, request)
+        except Exception as e:  # noqa: BLE001 - the built-ins still show
+            log.debug("sleep overview: sound files read failed: %s", e)
+            return None
+        rows = files.get("sounds") if isinstance(files, dict) else None
+        if not isinstance(rows, list):
+            return None
+        return [
+            {"key": r.get("key"), "title": r.get("title") or r.get("key"),
+             "builtin": bool(r.get("builtin"))}
+            for r in rows if isinstance(r, dict) and r.get("key")
+        ]
 
     async def _pending_restart() -> dict[str, Any] | None:
         """``{from_version, to_version}`` when the core says this plugin

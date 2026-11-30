@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -102,8 +103,11 @@ async def _move_out_of_music(sdk: PluginSDK) -> None:
     music_dir = sdk.core_config.music_dir
     old = sounds.sounds_dir(music_dir, sdk.config.sounds_subdir)
     moved = await asyncio.to_thread(
-        sounds.move_out_of_music, old, sounds.folder(sdk), music_dir,
+        sounds.move_out_once, old, sounds.folder(sdk), music_dir,
+        Path(sdk.data_dir) / sounds.MOVE_DONE_NAME,
     )
+    if moved is None:
+        return                      # done before, never again
     if moved["removed"] or moved["moved"]:
         log.info("sleep: moved out of the music library: %d deleted (rendered "
                  "again here), %d moved, %d left", moved["removed"],
@@ -196,9 +200,9 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
 
     @router.get("/sounds")
     async def list_sounds():
-        """The catalog's names and the page's settings. No file names and
-        no folder: where the files live is ``/sounds/files``, a household
-        read."""
+        """The built-in sounds and the page's settings. A household's own
+        recordings, the file names and the folder are in ``/sounds/files``,
+        a household read."""
         folder = sounds.folder(sdk)
         cat = sounds.catalog(folder)
         return {
@@ -208,7 +212,7 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
                     "title": s.title,
                     "builtin": s.builtin,
                 }
-                for s in cat.values()
+                for s in cat.values() if s.builtin
             ],
             "generating": sdk.state.get("regen_running", False),
             # What the upgrade to 1.5.0 did with the old folder in the
@@ -234,7 +238,8 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
         return {
             "dir": str(folder),
             "sounds": [
-                {"key": s.key, "builtin": s.builtin, "filename": s.filename}
+                {"key": s.key, "title": s.title, "builtin": s.builtin,
+                 "filename": s.filename}
                 for s in sounds.catalog(folder).values()
             ],
         }

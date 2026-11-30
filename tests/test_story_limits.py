@@ -170,3 +170,106 @@ def test_a_room_name_has_a_length_limit(stub_sdk):
     resp = TestClient(app).post("/v1/plugins/sleep/stories",
                                 json={"room_id": "r" * 121, "minutes": 10})
     assert resp.status_code == 422
+
+
+# ─── stories already live when the writer starts ─────────────────────────
+
+
+async def _insert(room, *, age_min=0, segments=0, status="writing") -> int:
+    async with engine.begin() as conn:
+        return (await conn.execute(text(
+            "INSERT INTO plugin_sleep.stories (room_id, minutes, status, segments, created_at) "
+            "VALUES (:room, 10, :status, :seg, NOW() - make_interval(mins => :age)) "
+            "RETURNING id"
+        ), {"room": room, "status": status, "seg": segments, "age": age_min})).scalar()
+
+
+async def _status(story_id) -> str:
+    async with engine.begin() as conn:
+        return (await conn.execute(text(
+            "SELECT status FROM plugin_sleep.stories WHERE id = :i"), {"i": story_id})).scalar()
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_stories_live_before_the_writer_started_meet_the_same_rules(limits_env):
+    """Rows written before this version (or before a restart) are not all
+    worked through: a made-up room, a first passage nobody waited for, and
+    anything past the limits are stopped; the newest are kept."""
+    ghost = await _insert("nowhere")
+    stale = await _insert("room0", age_min=60)
+    rooms = [await _insert(r) for r in ROOMS[1:1 + stories.MAX_LIVE_STORIES]]
+    browsers = [await _insert(None, status="playing", segments=1) for _ in range(3)]
+    stopped = set(await stories.resume_check(limits_env))
+    # Two browsers at most, six in all, the newest kept.
+    assert stopped == {ghost, stale, browsers[0], rooms[0], rooms[1]}
+    assert await _live() == stories.MAX_LIVE_STORIES
+    assert await _status(rooms[-1]) == "writing"
+    assert await _status(browsers[-1]) == "playing"
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_the_writer_checks_what_it_resumes_once(limits_env, monkeypatch):
+    calls = 0
+
+    async def counted(sdk):
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(stories, "resume_check", counted)
+    await stories.tick(limits_env)
+    await stories.tick(limits_env)
+    assert calls == 1
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_padded_room_name_is_stored_as_the_room(limits_env):
+    first = await stories.start(limits_env, room_id="  room0 ", minutes=10)
+    assert first["room_id"] == "room0"
+    await stories.start(limits_env, room_id="room0", minutes=20)
+    assert await _live() == 1                       # the same room: replaced
+    with pytest.raises(stories.StoryError):
+        await stories.start(limits_env, room_id="   ", minutes=10)
+    with pytest.raises(stories.StoryError, match="too long"):
+        await stories.start(limits_env, room_id="r" * 121, minutes=10)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_replacing_a_story_before_it_starts_keeps_no_row(limits_env):
+    for _ in range(5):
+        await stories.start(limits_env, room_id="room0", minutes=10)
+    assert await _story_rows() == 1
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_finished_stories_are_tidied_with_storytime_off(limits_env):
+    """The sleep timer tidies too, so audio and text go on time with the
+    story writer switched off."""
+    from domovoi_plugin_sleep.workers.timer import SleepTimer
+
+    old = await _insert(None, status="done")
+    async with engine.begin() as conn:
+        await conn.execute(text(
+            "UPDATE plugin_sleep.stories SET ended_at = NOW() - interval '31 days' "
+            "WHERE id = :i"), {"i": old})
+    limits_env.config.story_enabled = False
+    await SleepTimer(limits_env).tick()
+    assert await _story_rows() == 0
+
+
+@pytest.mark.asyncio
+async def test_surprise_me_with_storytime_off_asks_no_model(stub_sdk, monkeypatch):
+    stub_sdk.core_config = SimpleNamespace(ai_features=True, use_stubs=True)
+    stub_sdk.config.story_enabled = False
+
+    async def no_model(*a, **kw):
+        raise AssertionError("the model was asked")
+
+    monkeypatch.setattr(stories, "generate", no_model)
+    with pytest.raises(stories.StoryError, match="switched off"):
+        await stories.ideas(stub_sdk)
