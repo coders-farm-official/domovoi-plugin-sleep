@@ -2,6 +2,13 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.2
+
+- security fixes: the house tells at most six stories at once (one per room, two in browsers) and says so when it's full, by voice too; a story starts only in a room the house has; "surprise me" thinks of one set of ideas at a time
+- the browser player's audio (sounds, your recordings, stories) needs the household token, which the Sleep page adds; the sound list no longer shows where the files are kept on the server
+- the one-time move out of the music library only touches the folder Sleep made itself, and runs once
+- with Storytime switched off, no new story starts
+
 ## 1.5.1
 
 - Any spoken request for a story now starts a bedtime story in the room: "tell me a story", "tell me a short story" (about 3 minutes), "tell me a long story" (about 20), "read us a story about a fox", "story time". Before, only a size, a length or "bedtime" did, and the rest got a quick answer instead
