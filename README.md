@@ -68,9 +68,11 @@ Near the end the story slows down, and it lands a sleepy ending on time.
 * **Lengths** — S 3 min · M 10 · L 20 · XL 40 · Huge 90, or any number
   of minutes (1–180). By voice: "a small / medium / long / extra long /
   huge story", "a 25 minute bedtime story", "tell me a story about otters
-  for 20 minutes". Plain "tell me a story" (or "a short story") stays a
-  quick one from the Q&A model; a size, a length or "bedtime" makes it
-  Storytime. "Stop the story" ends it, as does "stop the sounds".
+  for 20 minutes". Any spoken request for a story is Storytime: "tell me a
+  story" (medium), "tell me a short story" (small), "read us a story
+  about a fox", "story time". In chat or on a phone, a plain "tell me
+  a story" still gets a written story, since there is no room to play
+  one in; name a room ("... in the kids room") to hear it there. "Stop the story" ends it, as does "stop the sounds".
 * **The Sleep page** — a Storytime card: what it's about (or *surprise
   me* for three ideas to pick from), length, tone (cozy, silly,
   adventure, magical, calm), who's listening (kids, grown-ups), an
