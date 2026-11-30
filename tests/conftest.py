@@ -51,7 +51,31 @@ def _resolve_test_database_url() -> str:
     return f"{head}{sep}{dbname_only}_test" + (f"?{query}" if query else "")
 
 
-os.environ["DATABASE_URL"] = _resolve_test_database_url()
+def _refuse_live_database(url: str) -> None:
+    """Never a database by accident: with no TEST_DATABASE_URL or
+    DATABASE_URL set the run stops (the old built-in default was port 6432,
+    where an installed Domovoi keeps its live Postgres), and port 6432 needs
+    DOMOVOI_TEST_DB_ON_6432=1 (a development compose Postgres). The same
+    rule as the core's domovoi/tests/db_guard.py, kept here so the tests
+    also guard on cores without it."""
+    from urllib.parse import urlsplit
+
+    if not (os.environ.get("TEST_DATABASE_URL") or os.environ.get("DATABASE_URL")):
+        raise RuntimeError(
+            "Refusing to pick a test database: set TEST_DATABASE_URL (or DATABASE_URL) "
+            "to a migrated *_test database, e.g. on the test Postgres at 127.0.0.1:6433.")
+    try:
+        port = urlsplit(url).port or 5432
+    except ValueError:
+        port = None
+    if port == 6432 and os.environ.get("DOMOVOI_TEST_DB_ON_6432") != "1":
+        raise RuntimeError(
+            "Refusing a test database on port 6432 (an installed Domovoi's live Postgres). "
+            "If 6432 here is your development compose Postgres, set DOMOVOI_TEST_DB_ON_6432=1.")
+
+_url = _resolve_test_database_url()
+_refuse_live_database(_url)
+os.environ["DATABASE_URL"] = _url
 _dbname = os.environ["DATABASE_URL"].rsplit("/", 1)[-1].partition("?")[0]
 if not _dbname.endswith("_test"):
     raise RuntimeError(

@@ -42,6 +42,15 @@ class _RecordingCore:
         self.sounds_payload: dict | None = None      # override for stream tests
         self.status_payload: dict = {"startup_hooks": []}
         self.plugin_routes_gone = False
+        self.reads: list[tuple[str, str, dict]] = []  # (method, path, headers)
+        self.files_payload: dict | None = None       # the household read only
+
+    async def _request(self, method: str, path: str, *, params=None, json_body=None,
+                       headers=None):
+        """The household reads: the web process sends the caller's own
+        credential (web.core_read)."""
+        self.reads.append((method, path, dict(headers or {})))
+        return await self.get(path, params=params)
 
     async def get(self, path: str, *, params=None):
         if self.fail:
@@ -51,6 +60,8 @@ class _RecordingCore:
             # of this plugin's routes are mounted until the restart.
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="Not Found")
+        if path.endswith("/sounds/files"):
+            return self.files_payload or self.sounds_payload or {"sounds": []}
         if path.endswith("/sounds"):
             return self.sounds_payload or {
                 "sounds": [{"key": "brown noise", "title": "Brown noise",
@@ -128,6 +139,29 @@ def test_overview_reads_rooms_sessions_and_core(web_client) -> None:
     (session,) = [s for s in body["sessions"] if s["room_id"] == "bedroom"]
     assert session["sound_key"] == "brown noise"
     assert session["stop_at"]                    # ISO timestamp, not a countdown
+
+
+@requires_db
+def test_overview_lists_added_recordings_from_the_household_read(web_client) -> None:
+    """The open list has the built-ins only; the overview (a household
+    read) gets the household's own recordings from the core's household
+    read, as the caller, and passes no file names on."""
+    import asyncio
+    asyncio.run(_seed())
+
+    ctx, client = web_client
+    ctx.core.files_payload = {"dir": "/srv/x", "sounds": [
+        {"key": "brown noise", "title": "Brown noise", "builtin": True,
+         "filename": "brown-noise.ogg"},
+        {"key": "grandma reading", "title": "Grandma reading", "builtin": False,
+         "filename": "Grandma reading.mp3"},
+    ]}
+    resp = client.get("/api/plugins/sleep/overview", headers={"X-Device-Token": "t"})
+    assert resp.status_code == 200
+    sounds = resp.json()["sounds"]
+    assert {"key": "grandma reading", "title": "Grandma reading", "builtin": False} in sounds
+    assert "filename" not in str(sounds) and "/srv/x" not in resp.text
+    assert ctx.core.reads[-1][2]["x-device-token"] == "t"
 
 
 @requires_db
@@ -250,6 +284,27 @@ def test_stream_missing_file_409(web_client, tmp_path) -> None:
     ctx.core.sounds_payload = _sounds_payload(tmp_path)   # file never written
     resp = client.get("/api/plugins/sleep/sounds/brown%20noise/stream")
     assert resp.status_code == 409
+
+
+def test_stream_shows_the_core_the_callers_own_credential(web_client, tmp_path) -> None:
+    """The stream routes are household reads: the folder comes from the
+    core's household read, asked for with the caller's credential. A
+    browser's <audio> sends its token in the query; it goes on as the
+    header."""
+    ctx, client = web_client
+    (tmp_path / "brown-noise.ogg").write_bytes(b"OggS fake audio")
+    ctx.core.sounds_payload = _sounds_payload(tmp_path)
+    resp = client.get("/api/plugins/sleep/sounds/brown%20noise/stream",
+                      params={"device_token": "tok-from-the-query"})
+    assert resp.status_code == 200
+    method, path, headers = ctx.core.reads[-1]
+    assert (method, path) == ("GET", "/v1/plugins/sleep/sounds/files")
+    assert headers["x-device-token"] == "tok-from-the-query"
+    client.get("/api/plugins/sleep/sounds/brown%20noise/stream",
+               headers={"X-Device-Token": "tok-in-the-header", "Cookie": "c=1"})
+    _m, _p, headers = ctx.core.reads[-1]
+    assert headers["x-device-token"] == "tok-in-the-header"
+    assert headers["cookie"] == "c=1"
 
 
 def test_stream_core_down_503(web_client) -> None:

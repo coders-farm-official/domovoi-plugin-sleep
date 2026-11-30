@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -99,8 +100,14 @@ async def _move_out_of_music(sdk: PluginSDK) -> None:
     """The upgrade to 1.5.0: the sounds leave the music library. The
     room players are told to rescan so the old files leave their
     databases too."""
-    old = sounds.sounds_dir(sdk.core_config.music_dir, sdk.config.sounds_subdir)
-    moved = await asyncio.to_thread(sounds.move_out_of_music, old, sounds.folder(sdk))
+    music_dir = sdk.core_config.music_dir
+    old = sounds.sounds_dir(music_dir, sdk.config.sounds_subdir)
+    moved = await asyncio.to_thread(
+        sounds.move_out_once, old, sounds.folder(sdk), music_dir,
+        Path(sdk.data_dir) / sounds.MOVE_DONE_NAME,
+    )
+    if moved is None:
+        return                      # done before, never again
     if moved["removed"] or moved["moved"]:
         log.info("sleep: moved out of the music library: %d deleted (rendered "
                  "again here), %d moved, %d left", moved["removed"],
@@ -169,7 +176,7 @@ class StopBody(BaseModel):
 
 class StoryBody(BaseModel):
     # None: a story the browser plays itself (the server's voice).
-    room_id: str | None = Field(default=None, min_length=1)
+    room_id: str | None = Field(default=None, min_length=1, max_length=120)
     size: str | None = None
     minutes: int | None = Field(default=None, ge=1, le=180)
     premise: str = Field(default="", max_length=500)
@@ -193,9 +200,9 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
 
     @router.get("/sounds")
     async def list_sounds():
-        """Catalog + the on-disk location. ``dir``/``filename`` exist for
-        the web process's browser-stream route (same host, separate
-        process — it can read the files but doesn't know MUSIC_DIR)."""
+        """The built-in sounds and the page's settings. A household's own
+        recordings, the file names and the folder are in ``/sounds/files``,
+        a household read."""
         folder = sounds.folder(sdk)
         cat = sounds.catalog(folder)
         return {
@@ -204,11 +211,9 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
                     "key": s.key,
                     "title": s.title,
                     "builtin": s.builtin,
-                    "filename": s.filename,
                 }
-                for s in cat.values()
+                for s in cat.values() if s.builtin
             ],
-            "dir": str(folder),
             "generating": sdk.state.get("regen_running", False),
             # What the upgrade to 1.5.0 did with the old folder in the
             # music library (None when there was nothing to do).
@@ -220,6 +225,23 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
                 "default_timer_min": int(sdk.config.default_timer_min),
                 "file_length_min": int(sdk.config.file_length_min),
             },
+        }
+
+    @router.get("/sounds/files")
+    @device_endpoint        # where the household's files live on this server
+    async def sound_files():
+        """The sounds folder and each sound's file, for the web process's
+        browser stream and upload routes (same host, separate process: it
+        can read the files but doesn't know the plugin's data folder). It
+        calls this with the caller's own credential."""
+        folder = sounds.folder(sdk)
+        return {
+            "dir": str(folder),
+            "sounds": [
+                {"key": s.key, "title": s.title, "builtin": s.builtin,
+                 "filename": s.filename}
+                for s in sounds.catalog(folder).values()
+            ],
         }
 
     @router.post("/sounds/remove")
