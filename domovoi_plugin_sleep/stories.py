@@ -55,8 +55,7 @@ MIN_MINUTES = 1
 MAX_MINUTES = 180
 
 #: Spoken words for each size.
-#: Words that only mean Storytime next to "bedtime" ("tell me a short
-#: story" stays the Q&A model's short story).
+#: Casual size words ("tell me a short story"): the shortest size.
 CASUAL_SIZE_WORDS = ("short", "quick", "little", "tiny")
 SIZE_WORDS: dict[str, str] = {
     "small": "s", "short": "s", "quick": "s", "little": "s", "tiny": "s",

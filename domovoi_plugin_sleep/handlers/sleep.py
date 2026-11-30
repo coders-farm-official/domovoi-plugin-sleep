@@ -108,9 +108,37 @@ _STORY_TIMED_RE = re.compile(
     _TELL + rf"story{_ABOUT}{_ROOM}"
     + r" for (?P<num>\d+) (?P<unit>minutes?|mins?|hours?|hrs?)(?: please)?$"
 )
+# "tell me a story", "can you tell me a short story about a fox", "read us a
+# story in the bedroom" (1.5.1, owner's report): any request for a story
+# with no length or bigger size, "short" / "quick" / "little" / "tiny"
+# included. Only "tell" / "read" to me, us, the kids, them, him or her:
+# "tell everyone a story" is intercom's broadcast and "tell the kitchen a
+# story" is no request of this kind. A turn with no room to play it in
+# (typed chat, the dashboard) is declined, and the Q&A model tells it.
+_STORY_PLAIN_RE = re.compile(
+    r"^(?:(?:can you|could you|will you|would you|please) )?"
+    r"(?:tell|read)(?: me| us| the kids| them| him| her)? (?:a |an |another )?"
+    + rf"(?:(?P<casual>{_CASUAL_WORDS}) )?story(?: for (?:the )?(?:kids|me|us))?"
+    + rf"{_ABOUT}{_ROOM}(?: please)?$"
+)
+# "story time", "storytime in the kids room", "time for a story".
+_STORY_TIME_RE = re.compile(
+    rf"^(?:(?:it'?s )?story ?time|time for (?:a )?story){_ROOM}(?: please)?$"
+)
 _STOP_STORY_RE = re.compile(
     rf"^(?:stop|end|cancel) (?:the |this |that )?(?:bedtime )?story{_ROOM}$"
 )
+
+
+def _no_room_to_play(room_id: str | None) -> bool:
+    """No satellite room on this turn: none at all, or a phone's."""
+    if not room_id:
+        return True
+    try:
+        from domovoi.models import is_phone_room
+    except ImportError:  # pragma: no cover - every supported core has it
+        return str(room_id).startswith("phone-")
+    return is_phone_room(room_id)
 
 
 class SleepHandler(Handler):
@@ -129,8 +157,8 @@ class SleepHandler(Handler):
             "household added) in a room, with an automatic sleep timer "
             "and fade-out. Also stops them and lists what's available. "
             "Also tells AI bedtime stories that run for a chosen length "
-            "(action=story; only when a length, size or 'bedtime' is "
-            "asked for). "
+            "(action=story: any request for a story to be told or read in "
+            "a room; 'short' is about 3 minutes, 'long' about 20). "
             "Example: 'play brown noise in the bedroom for 30 minutes', "
             "'tell a huge bedtime story about otters in the kids room'."
         ),
@@ -178,6 +206,8 @@ class SleepHandler(Handler):
             FastPath(_LIST_RE, SleepHandler._list_from_match),
             FastPath(_STORY_SIZED_RE, SleepHandler._story_from_match),
             FastPath(_STORY_TIMED_RE, SleepHandler._story_from_match),
+            FastPath(_STORY_PLAIN_RE, SleepHandler._story_plain_from_match),
+            FastPath(_STORY_TIME_RE, SleepHandler._story_plain_from_match),
             FastPath(_STOP_STORY_RE, SleepHandler._stop_story_from_match),
         ]
 
@@ -217,6 +247,16 @@ class SleepHandler(Handler):
             about=groups.get("about"),
             spoken_room=groups.get("room"),
         )
+
+    async def _story_plain_from_match(self, m, ctx, session):
+        """A plain story request plays in a room; with no room to play it
+        in it is declined (None) and the Q&A model (or a chat's own model)
+        tells a story in the reply, as before 1.5.1. No room means no
+        room named and none on the turn, or a phone's turn (its mic or its
+        typed chat: the room a phone turn carries names the phone)."""
+        if not m.groupdict().get("room") and _no_room_to_play(ctx.room_id):
+            return None
+        return await self._story_from_match(m, ctx, session)
 
     async def _stop_story_from_match(self, m, ctx, session):
         return await self._stop_story(ctx, session, spoken_room=m.group("room"))

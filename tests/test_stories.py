@@ -85,16 +85,86 @@ def test_storytime_phrases(phrase, groups):
     assert _match(phrase) == groups
 
 
+def _any(phrase):
+    for rx in (handler_mod._STORY_SIZED_RE, handler_mod._STORY_TIMED_RE,
+               handler_mod._STORY_PLAIN_RE, handler_mod._STORY_TIME_RE):
+        m = rx.match(phrase)
+        if m:
+            return {k: v for k, v in m.groupdict().items() if v}
+    return None
+
+
+@pytest.mark.parametrize("phrase,groups", [
+    # 1.5.1 (owner's report): plain requests are Storytime too.
+    ("tell me a story", {}),
+    ("tell me a short story", {"casual": "short"}),
+    ("tell me a quick story", {"casual": "quick"}),
+    ("can you tell me a story", {}),
+    ("could you read us a story in the bedroom", {"room": "bedroom"}),
+    ("read me a story", {}),
+    ("tell me a story about a fox", {"about": "a fox"}),
+    ("tell me a short story about a fox in the kids room",
+     {"casual": "short", "about": "a fox", "room": "kids room"}),
+    ("tell the kids a story please", {}),
+    ("story time", {}),
+    ("storytime in the kids room", {"room": "kids room"}),
+    ("time for a story", {}),
+    ("tell me a long story", {"size": "long"}),
+    ("tell me a bedtime story", {}),
+])
+def test_story_requests_are_storytime(phrase, groups):
+    assert _any(phrase) == groups
+
+
 @pytest.mark.parametrize("phrase", [
-    # The Q&A model's short story stays its own.
-    "tell me a story",
-    "tell me a short story",
-    "tell me a story about a fox",
+    # Intercom's broadcast and room announcements, and questions.
+    "tell everyone a story",
+    "tell everyone a story about dragons",
+    "tell the kitchen a story",
+    "tell sam a story",
     "what is the story of rome",
+    "whats the story with the weather",
+    "a story",
     "play rain sounds",
 ])
 def test_phrases_storytime_leaves_alone(phrase):
-    assert _match(phrase) is None
+    assert _any(phrase) is None
+
+
+@pytest.mark.asyncio
+async def test_a_plain_request_with_no_room_is_left_to_the_qa_model(stub_sdk):
+    """Typed chat has no room: the plain fast path declines (None), and
+    the router hands the turn on to the Q&A model."""
+    from domovoi.sdk import Context
+
+    h = handler_mod.SleepHandler(stub_sdk)
+    m = handler_mod._STORY_PLAIN_RE.match("tell me a short story")
+    assert await h._story_plain_from_match(m, Context(room_id=None), None) is None
+    m = handler_mod._STORY_TIME_RE.match("story time")
+    assert await h._story_plain_from_match(m, Context(room_id=None), None) is None
+    # A phone's own turn (its mic or typed chat) names the phone, not a room.
+    m = handler_mod._STORY_PLAIN_RE.match("tell me a story")
+    assert await h._story_plain_from_match(m, Context(room_id="phone-abc123"), None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_plain_request_in_a_room_starts_a_short_story(stub_sdk, monkeypatch):
+    from domovoi.sdk import Context
+
+    started = {}
+
+    async def _start(sdk, *, room_id, minutes, premise):
+        started.update(room_id=room_id, minutes=minutes, premise=premise)
+
+    monkeypatch.setattr(handler_mod.stories, "start", _start)
+    h = handler_mod.SleepHandler(stub_sdk)
+    m = handler_mod._STORY_PLAIN_RE.match("tell me a short story about a fox")
+    resp = await h._story_plain_from_match(m, Context(room_id="bedroom"), None)
+    assert started == {"room_id": "bedroom", "minutes": 3, "premise": "a fox"}
+    assert "sleep" not in resp.text.lower() and "storytime" not in resp.text.lower()
+    m = handler_mod._STORY_PLAIN_RE.match("tell me a story")
+    await h._story_plain_from_match(m, Context(room_id="bedroom"), None)
+    assert started["minutes"] == 10
 
 
 def test_stop_the_story():

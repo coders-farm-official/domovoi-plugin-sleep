@@ -2,6 +2,11 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.1
+
+- Any spoken request for a story now starts a bedtime story in the room: "tell me a story", "tell me a short story" (about 3 minutes), "tell me a long story" (about 20), "read us a story about a fox", "story time". Before, only a size, a length or "bedtime" did, and the rest got a quick answer instead
+- in chat, on a phone, or anywhere with no room to play it in, a plain "tell me a story" still gets a written story; "tell everyone a story" is still one said in every room
+
 ## 1.5.0
 
 - every sound has its own character: ocean waves that break, a stream that bubbles, rain you can hear land, gusting wind, a fan with a hum, crickets with their own rhythm, and all at the same loudness
