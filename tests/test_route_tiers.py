@@ -35,8 +35,14 @@ from domovoi_plugin_sleep import web as web_mod
 
 TOKEN = "household-token-for-the-tier-tests"
 
-# Every non-GET route, and every gated GET, with the tier it must carry.
+# Every route with the tier it must carry. An unmarked GET asks for no
+# credential at all (webkit.enforce_route_tier), so it reads "open" here
+# and must be listed as such on purpose.
 CORE_TIERS = {
+    # The catalog's names and the page's settings: no file names, no
+    # folder (those are the household read /sounds/files).
+    ("GET", "/sounds"): "open",
+    ("GET", "/sounds/files"): "device",
     ("GET", "/state"): "device",
     ("POST", "/play"): "device",
     ("POST", "/stop"): "device",
@@ -53,7 +59,7 @@ WEB_TIERS = {
     ("POST", "/stop"): "device",
     # Storytime: starting, stopping and the ideas are household actions;
     # a story's read says what a room is listening to (and heartbeats a
-    # browser story). The passage stream is an open read like the sounds'.
+    # browser story). Its audio is a household read like its words.
     ("POST", "/stories"): "device",
     ("POST", "/stories/ideas"): "device",
     ("POST", "/stories/{story_id}/stop"): "device",
@@ -64,6 +70,9 @@ WEB_TIERS = {
     ("GET", "/stories/history/export"): "device",
     ("GET", "/stories/{story_id}/text"): "device",
     ("GET", "/stories/{story_id}/export"): "device",
+    ("GET", "/stories/{story_id}/segments/{n}/stream"): "device",
+    # The browser player's sounds, a household's own recordings among them.
+    ("GET", "/sounds/{key}/stream"): "device",
     ("POST", "/sounds/upload"): "device",
     ("POST", "/sounds/remove"): "device",
     ("POST", "/regenerate"): "admin",
@@ -75,8 +84,11 @@ def _tiers(router) -> dict[tuple[str, str], str]:
     for route in router.routes:
         tier = webkit.endpoint_tier(getattr(route, "endpoint", None))
         for method in getattr(route, "methods", None) or ():
-            if method in ("GET", "HEAD") and tier != "device":
-                continue          # open reads, not what this table is about
+            if method == "HEAD":
+                continue          # rides with its GET
+            if method == "GET" and tier == "admin":
+                out[(method, route.path)] = "open"   # unmarked: no credential
+                continue
             out[(method, route.path)] = tier
     return out
 
@@ -189,10 +201,54 @@ def test_web_routes_carry_the_household_tier() -> None:
     assert _tiers(router) == WEB_TIERS
 
 
+#: The one read anyone may make: the core's catalog of names.
+OPEN_READS = {("GET", "/sounds")}
+
+
 def test_nothing_is_open_to_a_caller_with_no_credential() -> None:
     _, router = _web()
-    for table in (_tiers(_core_router()), _tiers(router)):
-        assert "open" not in table.values()
+    core = {k for k, v in _tiers(_core_router()).items() if v == "open"}
+    web = {k for k, v in _tiers(router).items() if v == "open"}
+    assert core == OPEN_READS
+    assert web == set()
+
+
+def test_the_open_catalog_names_no_file_or_folder(stub_sdk) -> None:
+    app = FastAPI()
+    app.include_router(core_mod._build_core_router(stub_sdk), prefix="/v1/plugins/sleep")
+    from conftest import seed_sound_files
+
+    folder = seed_sound_files(stub_sdk.data_dir)
+    (folder / "Grandma reading.mp3").write_bytes(b"ID3")
+    body = TestClient(app).get("/v1/plugins/sleep/sounds").json()
+    assert body["sounds"] and "dir" not in body
+    assert all("filename" not in s for s in body["sounds"])
+    assert str(stub_sdk.data_dir) not in str(body)
+    # A household's own recordings are named only in the household read.
+    assert all(s["builtin"] for s in body["sounds"])
+    assert "grandma" not in str(body).lower()
+    files = TestClient(app).get("/v1/plugins/sleep/sounds/files").json()
+    assert {"key": "grandma reading", "title": "Grandma reading", "builtin": False,
+            "filename": "Grandma reading.mp3"} in files["sounds"]
+
+
+@pytest.mark.parametrize("path", [
+    "/api/plugins/sleep/stories/1/segments/1/stream",
+    "/api/plugins/sleep/sounds/brown%20noise/stream",
+])
+def test_the_audio_streams_refuse_an_anonymous_caller(household, path) -> None:
+    ctx, router = _web()
+    client = _gated(router, "/api/plugins/sleep")
+    assert client.get(path).status_code == 401
+    assert ctx.core.gets == []
+
+
+def test_the_sound_files_read_refuses_an_anonymous_caller(household) -> None:
+    client = _gated(_core_router(), "/v1/plugins/sleep")
+    assert client.get("/v1/plugins/sleep/sounds/files").status_code == 401
+    ok = client.get("/v1/plugins/sleep/sounds/files",
+                    params={"device_token": TOKEN})
+    assert ok.status_code == 200, ok.text
 
 
 # ─── the gate, both hops ─────────────────────────────────────────────────
@@ -271,10 +327,11 @@ def test_the_overview_answers_a_paired_device(household, credential) -> None:
     body = resp.json()
     assert body["sessions"] == [] and body["core_online"] is True
     # The defaults come with the catalog now: the overview never needs the
-    # core's (device-tier) session read, so the web hop holds no credential
-    # it would have to forward.
+    # core's (device-tier) session read.
     assert body["defaults"] == {"default_timer_min": 45, "file_length_min": 60}
-    assert ctx.core.gets == ["/v1/plugins/sleep/sounds"]
+    # The open list (built-ins), then the household read for the
+    # household's own recordings, asked for as this caller.
+    assert ctx.core.gets == ["/v1/plugins/sleep/sounds", "/v1/plugins/sleep/sounds/files"]
 
 
 def test_the_core_session_read_refuses_an_anonymous_caller(household) -> None:

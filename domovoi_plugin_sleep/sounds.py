@@ -42,6 +42,10 @@ RECIPE_VERSION = 2
 
 SIDECAR_NAME = ".domovoi-sleep.json"
 
+#: In the plugin's own data folder: the move out of the music library
+#: (:func:`move_out_once`) has run, so it never runs again.
+MOVE_DONE_NAME = ".moved-out-of-music.json"
+
 # Extensions we accept as a person's own sounds.
 _AUDIO_EXTS = {".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a"}
 
@@ -119,9 +123,15 @@ def folder(sdk) -> Path:
     return Path(sdk.data_dir) / "sounds"
 
 
-def sounds_dir(music_dir: str, subdir: str) -> Path:
-    """The folder in the music library the sounds lived in before 1.5.0."""
-    return Path(music_dir).expanduser() / subdir
+def sounds_dir(music_dir: str, subdir: str) -> Path | None:
+    """The folder in the music library the sounds lived in before 1.5.0,
+    or None when the setting isn't a single folder name inside it (blank,
+    a path, ``..``): then there is nothing of Sleep's to move."""
+    name = str(subdir or "").strip()
+    if (not name or name in (".", "..") or "/" in name or "\\" in name
+            or ":" in name or Path(name).is_absolute()):
+        return None
+    return Path(music_dir).expanduser() / name
 
 
 async def player_url(sdk, room_id: str, path: Path) -> str:
@@ -361,23 +371,49 @@ def remove_own(folder: Path, key: str) -> bool:
 
 # ─── moving out of the music library (1.5.0) ─────────────────────────────
 
-def move_out_of_music(old: Path, new: Path) -> dict[str, int]:
+def _is_old_sounds_folder(old: Path | None, new: Path, music_dir: str | None) -> bool:
+    """Whether ``old`` is the folder Sleep itself used before 1.5.0: a real
+    folder (not a link) directly inside the music library, still holding
+    the sidecar Sleep wrote next to its renders. Anything else is left
+    alone, so a music folder that only shares the name is never touched,
+    and once the move is done (the sidecar goes last) it never runs again."""
+    if old is None or old.is_symlink() or not old.is_dir():
+        return False
+    real = os.path.realpath(old)
+    if real == os.path.realpath(new):
+        return False
+    if music_dir is not None:
+        root = os.path.realpath(Path(music_dir).expanduser())
+        if os.path.dirname(real) != root:
+            return False
+    sidecar = old / SIDECAR_NAME
+    return sidecar.is_file() and not sidecar.is_symlink()
+
+
+def move_out_of_music(old: Path | None, new: Path, music_dir: str | None = None) -> dict[str, int]:
     """Empty the music-library folder the sounds used to live in: the
     rendered built-ins and the sidecar are deleted (they are rendered
     again in ``new``), a person's own audio files and Storytime's
     passages move to ``new``. A file whose name is already taken in
     ``new`` stays where it is. The folder goes if it ends up empty.
+    Runs only on Sleep's own old folder (:func:`_is_old_sounds_folder`),
+    and the sidecar is deleted last, so it runs once.
     Returns ``{"removed", "moved", "left"}``."""
     out = {"removed": 0, "moved": 0, "left": 0}
-    if not old.is_dir() or os.path.realpath(old) == os.path.realpath(new):
+    if not _is_old_sounds_folder(old, new, music_dir):
         return out
     new.mkdir(parents=True, exist_ok=True)
-    builtins = builtin_files() | {SIDECAR_NAME}
+    builtins = builtin_files()
+    real_old = os.path.realpath(old)
     for sub, dest in ((old, new), (old / STORIES_SUBDIR, new / STORIES_SUBDIR)):
-        if not sub.is_dir():
+        # No links anywhere: a linked (or junctioned) Stories folder is
+        # somebody else's folder and is left alone.
+        if sub.is_symlink() or not sub.is_dir():
+            continue
+        if os.path.realpath(sub) != os.path.join(real_old, *sub.relative_to(old).parts):
             continue
         for path in sorted(sub.iterdir()):
-            if not path.is_file() or path.is_symlink():
+            if not path.is_file() or path.is_symlink() or path.name == SIDECAR_NAME:
                 continue
             if sub == old and path.name in builtins:
                 path.unlink(missing_ok=True)
@@ -396,9 +432,34 @@ def move_out_of_music(old: Path, new: Path) -> dict[str, int]:
             dest.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(target))
             out["moved"] += 1
+    # Last: the mark that this folder was Sleep's. A move cut short runs
+    # again at the next start.
+    (old / SIDECAR_NAME).unlink(missing_ok=True)
+    out["removed"] += 1
     for sub in (old / STORIES_SUBDIR, old):
+        if sub.is_symlink():
+            continue
         try:
             sub.rmdir()                     # only when empty
         except OSError:
             pass
     return out
+
+
+def move_out_once(old: Path | None, new: Path, music_dir: str | None,
+                  done: Path) -> dict[str, int] | None:
+    """The upgrade's move, at most once for this plugin: skipped when
+    ``done`` (a file in the plugin's own data folder) says it already ran,
+    or when ``new`` already holds a render of this version (the upgrade
+    happened before this check existed). ``done`` is written once the move
+    step has run, whatever it found, so nothing in the music library can
+    start it again. Returns what the move did, or None when skipped."""
+    if done.exists() or (new / SIDECAR_NAME).exists():
+        if not done.exists():
+            done.parent.mkdir(parents=True, exist_ok=True)
+            done.write_text(json.dumps({"skipped": True}), encoding="utf-8")
+        return None
+    moved = move_out_of_music(old, new, music_dir)
+    done.parent.mkdir(parents=True, exist_ok=True)
+    done.write_text(json.dumps(moved), encoding="utf-8")
+    return moved

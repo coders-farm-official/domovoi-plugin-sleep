@@ -91,6 +91,33 @@ HISTORY_DAYS = 30
 STORIES_SUBDIR = "Stories"
 LIVE = ("writing", "playing")
 
+#: Stories being written or played at once, in the whole house. Each one
+#: keeps the house's model and voice busy, so the house tells only so
+#: many at a time. A room tells one story at a time (a new one replaces
+#: the old), so rooms reach this only in a big house.
+MAX_LIVE_STORIES = 6
+#: Of those, stories played in a browser rather than a room.
+MAX_BROWSER_STORIES = 2
+
+TOO_MANY_STORIES = (
+    f"I'm already telling {MAX_LIVE_STORIES} stories around the house. "
+    "Stop one of them, then ask again."
+)
+#: Room names are at most this long (the core route's limit too).
+MAX_ROOM_CHARS = 120
+#: A room story still waiting for its first passage this long after it was
+#: asked for is not picked up again when the writer starts (a restart, an
+#: upgrade, Storytime switched back on): whoever asked has stopped waiting.
+STALE_UNSTARTED_SEC = 15 * 60
+#: Finished stories are tidied (``_tidy``) at most this often outside the
+#: writer: the sleep timer does it, so deletion runs with Storytime off too.
+TIDY_EVERY_SEC = 600.0
+
+TOO_MANY_BROWSER_STORIES = (
+    f"{MAX_BROWSER_STORIES} stories are already playing in browsers. "
+    "Stop one of them, then try again."
+)
+
 
 class StoryError(Exception):
     """A story can't start (AI off, no room, bad length) — the text is
@@ -205,9 +232,22 @@ async def _update(sdk: PluginSDK, story_id: int, *, notify: str | None = None,
             await sdk.realtime.notify(s, "sessions_changed", notify)
 
 
-async def _end_room_stories(sdk: PluginSDK, room_id: str, *, keep: int | None = None) -> None:
-    """A room plays one story: a new one (or anything else) ends the old."""
+async def _end_room_stories(sdk: PluginSDK, room_id: str, *, keep: int | None = None,
+                            drop_unstarted: bool = False) -> None:
+    """A room plays one story: a new one (or anything else) ends the old.
+    ``drop_unstarted``: an old story that never got its first passage is
+    deleted rather than kept as a stopped row, so replacing a story again
+    and again doesn't fill the history."""
     async with sdk.db.session_scope() as s:
+        if drop_unstarted:
+            await s.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.stories "
+                    "WHERE room_id = :room AND status = 'writing' AND segments = 0 "
+                    "AND (CAST(:keep AS BIGINT) IS NULL OR id <> :keep)"
+                ),
+                {"room": room_id, "keep": keep},
+            )
         await s.execute(
             text(
                 f"UPDATE {SCHEMA}.stories SET status = 'stopped', updated_at = NOW(), "
@@ -238,6 +278,8 @@ async def start(
             "Storytime needs the AI features, and they're turned off on "
             "this Domovoi."
         )
+    if not getattr(sdk.config, "story_enabled", True):
+        raise StoryError("Storytime is switched off on this Domovoi.")
     minutes = int(minutes)
     if not MIN_MINUTES <= minutes <= MAX_MINUTES:
         raise StoryError(
@@ -252,26 +294,57 @@ async def start(
             raise StoryError(f"I don't have a sound called {bed_sound}.")
         bed_key = bed.key
     premise = re.sub(r"\s+", " ", premise or "").strip()[:500]
+    if room_id is not None:
+        # The core's room check trims the name; store it the way it checks it.
+        room_id = room_id.strip()
+        if not room_id:
+            raise StoryError("Which room should the story play in?")
+        if len(room_id) > MAX_ROOM_CHARS:
+            raise StoryError("That room name is too long.")
+        await _check_room(sdk, room_id)
 
-    if room_id:
-        await _end_room_stories(sdk, room_id)
-    async with sdk.db.session_scope() as s:
-        row = (
-            await s.execute(
-                text(
-                    f"INSERT INTO {SCHEMA}.stories "
-                    "(room_id, premise, tone, audience, minutes, bed_sound) "
-                    "VALUES (:room, :premise, :tone, :aud, :min, :bed) "
-                    f"RETURNING {_COLS}"
-                ),
-                {"room": room_id, "premise": premise, "tone": tone,
-                 "aud": audience, "min": minutes, "bed": bed_key},
-            )
-        ).mappings().first()
-        await sdk.realtime.notify(s, "sessions_changed", "story")
+    # One start at a time, so two at once can't both pass the count.
+    async with sdk.state.setdefault("story_start_lock", asyncio.Lock()):
+        live = [st for st in await live_stories(sdk)
+                # this room's own story is replaced, not added to
+                if not (room_id and st["room_id"] == room_id)]
+        if room_id is None and sum(
+                1 for st in live if st["room_id"] is None) >= MAX_BROWSER_STORIES:
+            raise StoryError(TOO_MANY_BROWSER_STORIES)
+        if len(live) >= MAX_LIVE_STORIES:
+            raise StoryError(TOO_MANY_STORIES)
+        if room_id:
+            await _end_room_stories(sdk, room_id, drop_unstarted=True)
+        async with sdk.db.session_scope() as s:
+            row = (
+                await s.execute(
+                    text(
+                        f"INSERT INTO {SCHEMA}.stories "
+                        "(room_id, premise, tone, audience, minutes, bed_sound) "
+                        "VALUES (:room, :premise, :tone, :aud, :min, :bed) "
+                        f"RETURNING {_COLS}"
+                    ),
+                    {"room": room_id, "premise": premise, "tone": tone,
+                     "aud": audience, "min": minutes, "bed": bed_key},
+                )
+            ).mappings().first()
+            await sdk.realtime.notify(s, "sessions_changed", "story")
     story = dict(row)
     kick(sdk)
     return story
+
+
+async def _check_room(sdk: PluginSDK, room_id: str) -> None:
+    """A story plays only in a room this house has (the core's own check,
+    which also wakes the room's player); a name nobody set up is refused
+    before anything is written."""
+    try:
+        known = await sdk.playback.ensure_room(room_id)
+    except Exception as e:  # noqa: BLE001 - the room lookup itself failed
+        log.warning("storytime: couldn't check room %r: %s", room_id, e)
+        raise StoryError("I couldn't check that room just now. Try again in a minute.")
+    if not known:
+        raise StoryError(f"I don't know a room called {room_id}.")
 
 
 async def stop(sdk: PluginSDK, story_id: int) -> dict[str, Any] | None:
@@ -448,18 +521,25 @@ async def _summarize(sdk: PluginSDK, summary: str, passage: str) -> str:
 
 async def ideas(sdk: PluginSDK, *, tone: str = "cozy", audience: str = "kids",
                 hint: str = "") -> list[str]:
-    """Three story ideas for the page's "surprise me"."""
+    """Three story ideas for the page's "surprise me". One request at a
+    time for the whole house: a second while one is thinking is refused."""
     if not sdk.core_config.ai_features:
         raise StoryError("Storytime needs the AI features, which are turned off.")
-    raw = await generate(
-        sdk,
-        f"Suggest three different bedtime story ideas for "
-        f"{_audience_words(audience)}, {_tone_words(tone)}."
-        + (f" Loosely inspired by: {hint}." if hint.strip() else "")
-        + " One idea per line, each a single sentence of at most 18 words. "
-        "No numbering, no titles, nothing else.",
-        max_tokens=160, temperature=1.0,
-    )
+    if not getattr(sdk.config, "story_enabled", True):
+        raise StoryError("Storytime is switched off on this Domovoi.")
+    lock = sdk.state.setdefault("story_ideas_lock", asyncio.Lock())
+    if lock.locked():
+        raise StoryError("I'm still thinking of ideas. Try again in a moment.")
+    async with lock:
+        raw = await generate(
+            sdk,
+            f"Suggest three different bedtime story ideas for "
+            f"{_audience_words(audience)}, {_tone_words(tone)}."
+            + (f" Loosely inspired by: {hint}." if hint.strip() else "")
+            + " One idea per line, each a single sentence of at most 18 words. "
+            "No numbering, no titles, nothing else.",
+            max_tokens=160, temperature=1.0,
+        )
     out: list[str] = []
     for line in raw.splitlines():
         line = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s*", "", line)
@@ -693,12 +773,63 @@ async def _settle_finished(sdk: PluginSDK, story: dict[str, Any], now: datetime)
     await _still_wanted(sdk, story, now)
 
 
+async def resume_check(sdk: PluginSDK) -> list[int]:
+    """Before the writer picks up stories that were live when it last
+    stopped (a restart, an upgrade, Storytime switched back on), hold
+    them to the same rules a new story meets: a room story only in a room
+    the house still has, nothing left waiting for its first passage for
+    longer than STALE_UNSTARTED_SEC, and no more than the limits (the
+    newest are kept). The rest are marked stopped. Returns their ids."""
+    now = _now()
+    live = await live_stories(sdk)
+    drop: list[int] = []
+    keep: list[dict[str, Any]] = []
+    for st in live:
+        room = st["room_id"]
+        if room is not None:
+            if st["segments"] == 0 and (
+                    now - st["created_at"]).total_seconds() > STALE_UNSTARTED_SEC:
+                drop.append(st["id"])
+                continue
+            try:
+                known = await sdk.playback.ensure_room(room)
+            except Exception as e:  # noqa: BLE001 - can't tell: leave it to the writer
+                log.warning("storytime: couldn't check room %r: %s", room, e)
+                known = True
+            if not known:
+                drop.append(st["id"])
+                continue
+        keep.append(st)
+    keep.sort(key=lambda st: st["id"], reverse=True)      # newest first
+    browsers = 0
+    kept = 0
+    for st in keep:
+        if st["room_id"] is None:
+            browsers += 1
+            if browsers > MAX_BROWSER_STORIES:
+                drop.append(st["id"])
+                continue
+        kept += 1
+        if kept > MAX_LIVE_STORIES:
+            drop.append(st["id"])
+    for story_id in drop:
+        await _update(sdk, story_id, status="stopped", notify="story")
+    if drop:
+        log.info("storytime: %d stor%s from before the writer started not picked up again",
+                 len(drop), "y" if len(drop) == 1 else "ies")
+    return drop
+
+
 async def tick(sdk: PluginSDK) -> None:
     """One writer pass: each live story gets at most one passage, oldest
     first, then old files are tidied away. Serialized: a kick and the
-    worker's tick never write the same passage twice."""
+    worker's tick never write the same passage twice. The first pass in
+    this process checks what it is resuming (``resume_check``)."""
     lock = sdk.state.setdefault("story_lock", asyncio.Lock())
     async with lock:
+        if not sdk.state.get("story_resume_checked"):
+            await resume_check(sdk)
+            sdk.state["story_resume_checked"] = True
         for story in await live_stories(sdk):
             now = _now()
             # Whether anything of this story reached its listener before
@@ -726,6 +857,12 @@ async def tick(sdk: PluginSDK) -> None:
                     if final:
                         await _finish_in_room(sdk, story)
             except Exception as e:  # noqa: BLE001 - one story's failure is its own
+                if not started and await get(sdk, story["id"]) is None:
+                    # Replaced before its first passage landed (the row is
+                    # gone): nobody is waiting for it, so nothing to say.
+                    (stories_dir(sdk) / segment_filename(story["id"], 1)).unlink(
+                        missing_ok=True)
+                    continue
                 log.exception("storytime: story %s failed", story["id"])
                 failed = not started
                 await _update(
@@ -743,6 +880,19 @@ async def tick(sdk: PluginSDK) -> None:
                     # story ends on what it has rather than looping.
                     await _update(sdk, story["id"], writing_done=True)
         await _tidy(sdk)
+        sdk.state["story_tidied_at"] = asyncio.get_running_loop().time()
+
+
+async def tidy_if_due(sdk: PluginSDK) -> None:
+    """The sleep timer's call: tidy finished stories when the writer hasn't
+    lately, so their audio and text are deleted on time with Storytime
+    switched off too."""
+    now = asyncio.get_running_loop().time()
+    last = sdk.state.get("story_tidied_at")
+    if last is not None and now - last < TIDY_EVERY_SEC:
+        return
+    sdk.state["story_tidied_at"] = now
+    await _tidy(sdk)
 
 
 #: What a room hears when its story never started.

@@ -91,6 +91,12 @@ Near the end the story slows down, and it lands a sleepy ending on time.
   entry are deleted 30 days after it ends.
 * **If a room's story can't start** (the model or the room's player
   isn't answering), the room says so out loud, once.
+* **How many at once** — one story per room (a new one replaces the
+  old), two in browsers, and six in the whole house. Past that, the house
+  says so and asks you to stop one first. A story starts only in a room
+  the house has. After a restart the same limits apply to the stories that
+  were going, and one still waiting for its first part after 15 minutes is
+  dropped. A story replaced before it started leaves no history entry.
 
 ## Install
 
@@ -122,7 +128,7 @@ zero-licensing story stays intact.
 
 | Setting | Default | Notes |
 |---|---|---|
-| Old sounds folder | `Ambient sounds` | Where in the music library the sounds lived before 1.5.0. On the upgrade, Sleep empties it once: its own renders are deleted (rendered again in its own folder), your recordings and stories move over, anything else stays. |
+| Old sounds folder | `Ambient sounds` | Where in the music library the sounds lived before 1.5.0. On the upgrade, Sleep empties it once: its own renders are deleted (rendered again in its own folder), your recordings and stories move over, anything else stays. Only a folder Sleep made itself is touched (it holds Sleep's own settings file), and only a single folder name directly in the music library counts. It runs once: Sleep records that in its own folder, and never follows a link. |
 | Sound length | `60` min | Also the hard ceiling on any session — the file simply ends. ~30 MB per hour per sound. |
 | Default sleep timer | `45` min | Used when no duration is spoken. 0 = play to file end. |
 | Fade-out | `20` s | Volume ramp before a timed stop. |
@@ -156,8 +162,10 @@ zero-licensing story stays intact.
   paired device — the household token or an admin session. A session
   list says which rooms have somebody asleep and until when, so since
   1.2.4 it is no longer open to anything on the LAN. Regenerating the
-  sounds takes an admin. The sound catalog and the browser stream stay
-  open.
+  sounds takes an admin. Since 1.5.2 the browser player's audio (the
+  sounds, your own recordings and stories) needs the household token as
+  well; the page adds it. Only the names of the built-in sounds stay open;
+  your own recordings are listed for paired devices only.
 * A sound started from the Sleep page, and a stop from the page or the
   timer, reach the room's satellite (since 1.2.5, on a Domovoi core
   with plugin SDK 1.6 or later: `sdk.playback.dispatch`). On an older

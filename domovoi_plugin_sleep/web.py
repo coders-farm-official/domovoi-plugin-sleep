@@ -66,6 +66,57 @@ def _norm_key(raw: str) -> str:
     return " ".join(cleaned.split())
 
 
+#: Where the files live: a household read on the core, asked for with the
+#: caller's own credential.
+SOUND_FILES = "/v1/plugins/sleep/sounds/files"
+
+
+def caller_headers(request: Request) -> dict[str, str]:
+    """The credential the caller showed this process, to show the core in
+    turn: the admin Bearer, the dashboard cookie, the household token. A
+    browser's ``<audio>`` can't send a header, so its household token
+    comes in the query (``?device_token=``) and goes on as the header."""
+    headers: dict[str, str] = {}
+    for name in ("authorization", "cookie", "x-device-token"):
+        value = request.headers.get(name)
+        if value:
+            headers[name] = value
+    if "x-device-token" not in headers:
+        token = (request.query_params.get("device_token") or "").strip()
+        if token:
+            headers["x-device-token"] = token
+    client = getattr(request, "client", None)
+    if client is not None and getattr(client, "host", None):
+        headers["x-forwarded-for"] = client.host
+    return headers
+
+
+async def core_read(core: Any, path: str, request: Request) -> Any:
+    """GET a household-tier core route as the caller. The core client's
+    public ``get`` sends no credential, so this uses its request method
+    with the caller's headers; a client without it gets the household
+    token in the query, which a household read also takes."""
+    headers = caller_headers(request)
+    send = getattr(core, "_request", None)
+    if send is None:
+        token = headers.get("x-device-token")
+        return await core.get(path, params={"device_token": token} if token else None)
+    return await send("GET", path, headers=headers)
+
+
+async def _sound_files(core: Any, request: Request) -> dict[str, Any]:
+    """The sounds folder and its files, or the HTTP error to answer."""
+    try:
+        files = await core_read(core, SOUND_FILES, request)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - CoreDown et al. -> 503
+        raise HTTPException(status_code=503, detail=f"core service unreachable: {e}")
+    if not isinstance(files, dict) or not files.get("dir"):
+        raise HTTPException(status_code=503, detail="no sounds folder")
+    return files
+
+
 def upload_name(raw: str, builtin_files: set[str]) -> str | None:
     """sounds.upload_name, mirrored (a test holds the two together): a
     safe file name for an added sound, or None."""
@@ -165,7 +216,7 @@ def build_router(ctx: Any) -> APIRouter:
     # The page reads it with the household token like every other read.
     @router.get("/overview")
     @device_endpoint
-    async def overview() -> dict[str, Any]:
+    async def overview(request: Request) -> dict[str, Any]:
         """Rooms + active sessions from the DB; catalog + defaults from
         the core (its failure degrades to core_online=false with an
         empty catalog — the page still renders rooms and sessions)."""
@@ -190,6 +241,9 @@ def build_router(ctx: Any) -> APIRouter:
         try:
             snd = await ctx.core.get("/v1/plugins/sleep/sounds")
             catalog = snd.get("sounds", [])
+            # The open list has the built-ins only; the household's own
+            # recordings come from the household read, as this caller.
+            catalog = await _full_catalog(request) or catalog
             moved_out = snd.get("moved_out") if isinstance(snd.get("moved_out"), dict) else None
             generating = bool(snd.get("generating"))
             if isinstance(snd.get("defaults"), dict):
@@ -241,6 +295,23 @@ def build_router(ctx: Any) -> APIRouter:
             "core_online": core_online,
             "waiting_for_restart": waiting_for_restart,
         }
+
+    async def _full_catalog(request: Request) -> list[dict[str, Any]] | None:
+        """Every sound, added recordings included (key, title, built-in),
+        or None when the household read doesn't answer."""
+        try:
+            files = await core_read(ctx.core, SOUND_FILES, request)
+        except Exception as e:  # noqa: BLE001 - the built-ins still show
+            log.debug("sleep overview: sound files read failed: %s", e)
+            return None
+        rows = files.get("sounds") if isinstance(files, dict) else None
+        if not isinstance(rows, list):
+            return None
+        return [
+            {"key": r.get("key"), "title": r.get("title") or r.get("key"),
+             "builtin": bool(r.get("builtin"))}
+            for r in rows if isinstance(r, dict) and r.get("key")
+        ]
 
     async def _pending_restart() -> dict[str, Any] | None:
         """``{from_version, to_version}`` when the core says this plugin
@@ -491,9 +562,12 @@ def build_router(ctx: Any) -> APIRouter:
         }
 
     @router.get("/stories/{story_id}/segments/{n}/stream")
-    async def story_segment_stream(story_id: int, n: int):
-        """One passage's audio for the browser player (the same posture as
-        the sounds' stream route: a local file, served from disk)."""
+    @device_endpoint        # what a room or a browser is being told tonight
+    async def story_segment_stream(story_id: int, n: int, request: Request):
+        """One passage's audio for the browser player: a household read
+        like the story's words (the page adds the household token to the
+        player's address). A room's player never comes here: it plays the
+        passage through the core's relay."""
         async with session_scope() as s:
             filename = (
                 await s.execute(
@@ -506,16 +580,7 @@ def build_router(ctx: Any) -> APIRouter:
             ).scalar()
         if not filename:
             raise HTTPException(status_code=404, detail="no such passage")
-        try:
-            snd = await ctx.core.get("/v1/plugins/sleep/sounds")
-        except HTTPException:
-            raise
-        except Exception as e:  # noqa: BLE001 — CoreDown et al. → 503
-            raise HTTPException(
-                status_code=503, detail=f"core service unreachable: {e}"
-            )
-        if not snd.get("dir"):
-            raise HTTPException(status_code=503, detail="no sounds folder")
+        snd = await _sound_files(ctx.core, request)
         root = (Path(snd["dir"]) / "Stories").resolve(strict=False)
         target = (root / filename).resolve(strict=False)
         try:
@@ -537,14 +602,7 @@ def build_router(ctx: Any) -> APIRouter:
     @device_endpoint
     async def upload_sound(request: Request, name: str = Query(..., max_length=400)) -> dict[str, Any]:
         """The request body is the file itself (no form encoding)."""
-        try:
-            snd = await ctx.core.get("/v1/plugins/sleep/sounds")
-        except HTTPException:
-            raise
-        except Exception as e:  # noqa: BLE001 — CoreDown et al. → 503
-            raise HTTPException(status_code=503, detail=f"core service unreachable: {e}")
-        if not snd.get("dir"):
-            raise HTTPException(status_code=503, detail="no sounds folder")
+        snd = await _sound_files(ctx.core, request)
         builtins = {s["filename"].lower() for s in snd.get("sounds", []) if s.get("builtin")}
         filename = upload_name(name, builtins)
         if filename is None:
@@ -604,19 +662,15 @@ def build_router(ctx: Any) -> APIRouter:
     # bytes are served from disk here (web and core share the host).
 
     @router.get("/sounds/{key}/stream")
-    async def sound_stream(key: str):
-        try:
-            snd = await ctx.core.get("/v1/plugins/sleep/sounds")
-        except HTTPException:
-            raise
-        except Exception as e:  # noqa: BLE001 — CoreDown et al. → 503
-            raise HTTPException(
-                status_code=503, detail=f"core service unreachable: {e}"
-            )
+    @device_endpoint        # a household's own recordings are among them
+    async def sound_stream(key: str, request: Request):
+        """A sound's file for the browser player, a household read (the
+        page adds the household token to the player's address)."""
+        snd = await _sound_files(ctx.core, request)
         match = next(
             (s for s in snd.get("sounds", []) if s.get("key") == key), None
         )
-        if match is None or not snd.get("dir"):
+        if match is None:
             raise HTTPException(
                 status_code=404, detail=f"unknown sound {key!r}"
             )
