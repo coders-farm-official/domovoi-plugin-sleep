@@ -410,20 +410,100 @@ SYSTEM_PROMPT = (
 )
 
 
+#: The house's keep_alive when the core doesn't share its own with plugins
+#: (core_config.ollama_keep_alive): the core's default.
+HOUSE_KEEP_ALIVE_DEFAULT = "24h"
+
+_UNSHARED = object()
+
+
+def _core_setting(sdk: PluginSDK, name: str) -> Any:
+    """A core setting from ``sdk.core_config``, or ``_UNSHARED`` on a core
+    that doesn't share it with plugins."""
+    try:
+        return getattr(sdk.core_config, name)
+    except AttributeError:
+        return _UNSHARED
+
+
+def keep_alive_value(raw: Any) -> str | int | float | None:
+    """The house's keep_alive as Ollama takes it, as the core sends it: a
+    duration ("24h"), a bare number as a NUMBER of seconds (negative =
+    forever), blank = not sent (the Ollama server's own default)."""
+    text_ = str(raw if raw is not None else "").strip()
+    if not text_:
+        return None
+    for kind in (int, float):
+        try:
+            return kind(text_)
+        except ValueError:
+            pass
+    return text_
+
+
+def _model_key(name: Any) -> str:
+    n = str(name or "").strip().lower()
+    return n if ":" in n or not n else n + ":latest"
+
+
+async def _loaded_num_ctx(client: Any, base: str, model: str) -> int | None:
+    """The context window ``model`` is loaded with right now (Ollama's
+    /api/ps), or None. Asking with the same one doesn't reload it."""
+    try:
+        resp = await client.get(f"{base}/api/ps")
+        if resp.status_code != 200:
+            return None
+        for m in resp.json().get("models") or []:
+            if _model_key(m.get("name") or m.get("model")) == _model_key(model):
+                n = int(m.get("context_length") or 0)
+                return n if n > 0 else None
+    except Exception:  # noqa: BLE001 - only a hint: without it nothing is sent
+        return None
+    return None
+
+
+async def _house_model_options(sdk: PluginSDK, client: Any, base: str,
+                               model: str) -> tuple[str | int | float | None, int | None]:
+    """(keep_alive, num_ctx) the way the house's own answers ask for its
+    Q&A model, so a story neither unloads it early nor reloads it at
+    another context window (reported 2026-12-03: after a story the model
+    came back at a 32k window and voice turns said "getting ready").
+    The core's settings when it shares them; else its default keep_alive
+    and the window the model is loaded with now."""
+    keep = _core_setting(sdk, "ollama_keep_alive")
+    keep_alive = keep_alive_value(HOUSE_KEEP_ALIVE_DEFAULT if keep is _UNSHARED else keep)
+    ctx = _core_setting(sdk, "ollama_num_ctx")
+    if ctx is _UNSHARED:
+        return keep_alive, await _loaded_num_ctx(client, base, model)
+    try:
+        n = int(ctx or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return keep_alive, (n if n > 0 else None)
+
+
 async def generate(sdk: PluginSDK, prompt: str, *, max_tokens: int,
                    temperature: float = 0.8) -> str:
     """One completion from the house's Q&A model, through ``sdk.http``
-    (so the household's AI switch applies)."""
-    url = f"{str(sdk.core_config.ollama_url).rstrip('/')}/api/generate"
+    (so the household's AI switch applies), asked with the house's own
+    keep_alive and context window."""
+    base = str(sdk.core_config.ollama_url).rstrip("/")
+    model = str(sdk.core_config.ollama_model)
     async with sdk.http.client(timeout=240.0) as client:
-        resp = await client.post(url, json={
-            "model": str(sdk.core_config.ollama_model),
+        keep_alive, num_ctx = await _house_model_options(sdk, client, base, model)
+        options: dict[str, Any] = {"num_predict": max_tokens, "temperature": temperature}
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
+        body: dict[str, Any] = {
+            "model": model,
             "system": SYSTEM_PROMPT,
             "prompt": prompt,
             "stream": False,
-            "keep_alive": "10m",
-            "options": {"num_predict": max_tokens, "temperature": temperature},
-        })
+            "options": options,
+        }
+        if keep_alive is not None:
+            body["keep_alive"] = keep_alive
+        resp = await client.post(f"{base}/api/generate", json=body)
         resp.raise_for_status()
         return str(resp.json().get("response") or "").strip()
 

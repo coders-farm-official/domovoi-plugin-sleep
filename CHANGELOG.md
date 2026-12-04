@@ -2,6 +2,15 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.4
+
+- Bedtime stories ask the house's answer model with the house's own
+  settings: how long it stays loaded, and its context window. Before, a
+  story set the model to unload 10 minutes later and could reload it with a
+  much larger window, so voice requests after a story could wait while the
+  model loaded again. On Domovoi versions that don't share those settings
+  with plugins, the model keeps the window it is already loaded with.
+
 ## 1.5.3
 
 - "Stop" (or "stop the music") during a bedtime story now ends the story.
