@@ -2,6 +2,18 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.5
+
+- Sleep sounds and stories now find a room by the name it has in
+  Settings → Rooms. "Play brown noise in the bedroom" used to answer "I
+  don't know a room called bedroom" when the room was named Bedroom but
+  its id was something else. Rooms are compared the way the house's own
+  room commands compare them: any case, with or without "the", and "bed
+  room" is the same as "bedroom". Room ids still work. If two rooms have
+  the same name, Sleep asks you to say it from the room you mean, rather
+  than guessing.
+- Replies say the room's name ("in the Kids' Room"), not its id.
+
 ## 1.5.4
 
 - Bedtime stories ask the house's answer model with the house's own
