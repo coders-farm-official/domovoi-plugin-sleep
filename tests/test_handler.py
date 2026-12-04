@@ -144,7 +144,7 @@ class _Recorder:
         monkeypatch.setattr(sessions, "active_sessions", fake_active)
 
         async def fake_known_rooms(self_handler, session):
-            return ["bedroom", "living_room"]
+            return [("bedroom", None), ("living_room", None)]
 
         monkeypatch.setattr(SleepHandler, "_known_rooms", fake_known_rooms)
 
@@ -256,3 +256,60 @@ async def test_execute_from_tool_routing(monkeypatch, stub_sdk):
     assert rec.starts[0]["timer_min"] == 20
     await handler.execute_from_tool({"action": "stop"}, CTX, None)
     assert rec.stops == ["bedroom"]
+
+
+# ─── rooms by their names (plugin board: "play brown noise in the bedroom"
+#     answered "I don't know a room called bedroom" for a room named Bedroom)
+
+
+def _rooms(monkeypatch, rooms):
+    async def fake_known_rooms(self_handler, session):
+        return rooms
+
+    monkeypatch.setattr(SleepHandler, "_known_rooms", fake_known_rooms)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["bedroom", "the bedroom", "Bedroom", "the bed room"])
+async def test_a_room_is_found_by_its_name(monkeypatch, stub_sdk, said):
+    _rooms(monkeypatch, [("rm_7f3a", "Bedroom"), ("rm_99", "Living Room")])
+    room_id, err = await SleepHandler(stub_sdk)._resolve_room(None, CTX, said)
+    assert (room_id, err) == ("rm_7f3a", "")
+
+
+@pytest.mark.asyncio
+async def test_a_names_play_reply_says_the_rooms_name(monkeypatch, stub_sdk):
+    rec = _Recorder(monkeypatch)
+    _rooms(monkeypatch, [("rm_7f3a", "Bedroom"), ("rm_99", "Kids' Room")])
+    resp = await _dispatch(SleepHandler(stub_sdk), "play brown noise in the kids room")
+    assert rec.starts[0]["room_id"] == "rm_99"
+    assert "Kids' Room" in resp.text and "rm_99" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_ids_still_match(monkeypatch, stub_sdk):
+    _rooms(monkeypatch, [("living_room", "Lounge")])
+    room_id, _ = await SleepHandler(stub_sdk)._resolve_room(None, CTX, "living room")
+    assert room_id == "living_room"
+
+
+@pytest.mark.asyncio
+async def test_two_rooms_with_one_name_are_not_guessed(monkeypatch, stub_sdk):
+    _rooms(monkeypatch, [("a", "Bedroom"), ("b", "bedroom")])
+    room_id, err = await SleepHandler(stub_sdk)._resolve_room(None, CTX, "bedroom")
+    assert room_id is None and "More than one room is called bedroom" in err
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_room_is_still_refused(monkeypatch, stub_sdk):
+    _rooms(monkeypatch, [("rm_7f3a", "Bedroom")])
+    room_id, err = await SleepHandler(stub_sdk)._resolve_room(None, CTX, "garage")
+    assert room_id is None and err == "I don't know a room called garage."
+
+
+def test_room_key_compares_like_the_core():
+    from domovoi_plugin_sleep.handlers.sleep import room_key
+
+    assert room_key("the Bedroom") == room_key("bed room") == "bedroom"
+    assert room_key("Kids’ Room") == room_key("kids_room") == room_key("the kid's room")
+    assert room_key("the") == ""
