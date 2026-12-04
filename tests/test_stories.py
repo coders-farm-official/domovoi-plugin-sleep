@@ -350,6 +350,89 @@ async def test_the_timer_tick_keeps_a_story_that_moved_to_its_next_passage(story
     assert (await stories.get(sdk, story["id"]))["status"] == "stopped"
 
 
+def _plays(sdk) -> int:
+    return len([c for c in sdk.playback.calls if c["action"] == "play_url"])
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_bare_stop_ends_the_story_when_the_next_passage_is_written(story_env):
+    """Reported 2026-12-03: "Stop" (core's music stop) mid-story, and the
+    story came back with each new passage. The player keeps its current
+    song after a stop, which tells it from a room that ran dry."""
+    sdk = story_env.sdk
+    story = await stories.start(sdk, room_id="bedroom", minutes=20)
+    await stories.tick(sdk)
+    first = _playing(sdk, _passage(sdk, story["id"], 1))
+    assert _plays(sdk) == 1
+
+    story_env.clients["bedroom"].program(state="stop", current={"file": first})
+    await stories.tick(sdk)                  # passage 2 is written
+
+    assert _plays(sdk) == 1                  # the room isn't started again
+    assert not getattr(story_env.clients["bedroom"], "appended", [])
+    assert await sessions.active_session(sdk, "bedroom") is None
+    assert (await stories.get(sdk, story["id"]))["status"] == "stopped"
+    assert ("bedroom", sessions.NOW_PLAYING_SOURCE) in sdk.now_playing.cleared
+
+    await stories.tick(sdk)                  # nothing more is written or played
+    assert (await stories.get(sdk, story["id"]))["segments"] == 2
+    assert _plays(sdk) == 1
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_the_timer_tick_ends_a_story_someone_stopped(story_env):
+    sdk = story_env.sdk
+    story = await stories.start(sdk, room_id="bedroom", minutes=20)
+    await stories.tick(sdk)
+    first = _playing(sdk, _passage(sdk, story["id"], 1))
+    story_env.clients["bedroom"].program(state="stop", current={"file": first})
+
+    await sessions.enforce(sdk)
+    assert await sessions.active_session(sdk, "bedroom") is None
+    await stories.tick(sdk)
+    st = await stories.get(sdk, story["id"])
+    assert st["status"] == "stopped" and st["segments"] == 1
+    assert _plays(sdk) == 1
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_pause_then_resume_keeps_the_story(story_env):
+    sdk = story_env.sdk
+    story = await stories.start(sdk, room_id="bedroom", minutes=20)
+    await stories.tick(sdk)
+    first = _playing(sdk, _passage(sdk, story["id"], 1))
+
+    story_env.clients["bedroom"].program(state="pause", current={"file": first})
+    await sessions.enforce(sdk)
+    await stories.tick(sdk)                  # written while paused: queued
+    assert await sessions.active_session(sdk, "bedroom") is not None
+    (queued,) = story_env.clients["bedroom"].appended
+    assert _target(sdk, queued) == _passage(sdk, story["id"], 2)
+
+    story_env.clients["bedroom"].program(state="play", current={"file": first})
+    await sessions.enforce(sdk)
+    st = await stories.get(sdk, story["id"])
+    assert st["status"] == "playing" and _plays(sdk) == 1
+    assert await sessions.active_session(sdk, "bedroom") is not None
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_room_that_ran_dry_starts_again_with_the_next_passage(story_env):
+    """The player forgot its current song: it played everything queued."""
+    sdk = story_env.sdk
+    story = await stories.start(sdk, room_id="bedroom", minutes=20)
+    await stories.tick(sdk)
+    story_env.clients["bedroom"].program(state="stop", current=None)
+    await stories.tick(sdk)
+    assert _plays(sdk) == 2
+    assert (await stories.get(sdk, story["id"]))["status"] == "playing"
+    assert await sessions.active_session(sdk, "bedroom") is not None
+
+
 @requires_db
 @pytest.mark.asyncio
 async def test_a_story_ends_on_its_length(story_env):
