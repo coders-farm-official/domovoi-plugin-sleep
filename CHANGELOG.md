@@ -2,6 +2,15 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.6
+
+- Number settings now have limits on Domovoi 1.5.1 and later, which
+  refuses a save outside them, so no interval or timeout can be set to
+  0 and keep a worker busy without a pause. Sound file length 1-720 minutes, default sleep timer 0-720 minutes
+  (0 still plays to the end of the file), fade-out 0-600 seconds, and
+  the timer and story writer intervals 1-60 seconds.
+  Older Domovoi versions load the plugin as before.
+
 ## 1.5.5
 
 - Sleep sounds and stories now find a room by the name it has in

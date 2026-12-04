@@ -10,9 +10,19 @@ last generation wrote and regenerates only what drifted.
 
 from __future__ import annotations
 
+import dataclasses
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from domovoi.sdk import FieldSpec
+
+
+def _range(lo: float | None = None, hi: float | None = None) -> dict:
+    """``min=`` / ``max=`` for a number setting, on a core whose FieldSpec
+    takes them (SDK 1.24: the core refuses a save outside the range). An
+    older core's FieldSpec has neither, and gets nothing."""
+    names = {f.name for f in dataclasses.fields(FieldSpec)}
+    return {k: v for k, v in (("min", lo), ("max", hi)) if v is not None and k in names}
 
 
 class SleepSettings(BaseSettings):
@@ -58,7 +68,7 @@ SLEEP_FIELDSPECS: list[FieldSpec] = [
         group="Sounds", kind="text", tier="restart",
     ),
     FieldSpec(
-        name="file_length_min", label="Sound length (minutes)",
+        name="file_length_min", **_range(1, 720), label="Sound length (minutes)",
         help="How long each generated sound plays before stopping on its "
              "own. Longer files use more disk (roughly 30 MB per hour per "
              "sound). Regenerated on next core restart.",
@@ -71,13 +81,13 @@ SLEEP_FIELDSPECS: list[FieldSpec] = [
         group="Sounds", kind="bool", tier="restart",
     ),
     FieldSpec(
-        name="default_timer_min", label="Default sleep timer (minutes)",
+        name="default_timer_min", **_range(0, 720), label="Default sleep timer (minutes)",
         help="Used when no duration is spoken ('play brown noise'). "
              "0 plays to the end of the file.",
         group="Timers", kind="int",
     ),
     FieldSpec(
-        name="fade_out_sec", label="Fade-out (seconds)",
+        name="fade_out_sec", **_range(0, 600), label="Fade-out (seconds)",
         help="Gentle volume ramp before a timed stop. 0 stops abruptly.",
         group="Timers", kind="float",
     ),
@@ -87,7 +97,7 @@ SLEEP_FIELDSPECS: list[FieldSpec] = [
         group="Timers", kind="bool", tier="restart",
     ),
     FieldSpec(
-        name="timer_interval_sec", label="Timer tick (seconds)",
+        name="timer_interval_sec", **_range(1, 60), label="Timer tick (seconds)",
         help="How often timers are checked.",
         group="Timers", kind="float",
     ),
@@ -99,7 +109,7 @@ SLEEP_FIELDSPECS: list[FieldSpec] = [
         group="Storytime", kind="bool", tier="restart",
     ),
     FieldSpec(
-        name="story_interval_sec", label="Story writer tick (seconds)",
+        name="story_interval_sec", **_range(1, 60), label="Story writer tick (seconds)",
         help="How often the writer checks whether a story needs its next "
              "passage.",
         group="Storytime", kind="float",
