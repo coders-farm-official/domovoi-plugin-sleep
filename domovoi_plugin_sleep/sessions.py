@@ -4,8 +4,8 @@
 One row per room (upserted): what's playing, since when, and when to
 stop. The timer worker enforces ``stop_at`` with a gentle volume fade,
 and its tick doubles as the reconciliation sweep: a session whose room
-is no longer playing our file (user said "stop the music", file reached
-its end, satellite skipped away) is marked inactive so the dashboard
+is no longer playing our file (user said "stop" or "stop the music", file
+reached its end, satellite skipped away) is marked inactive so the dashboard
 and voice status never lie. Durability lives in the row, not in any
 in-memory task — a core restart mid-nap changes nothing.
 
@@ -324,7 +324,9 @@ async def _story_still_playing(
     if story is None or story["status"] not in stories.LIVE:
         return False
     if state == "stop":
-        return not story["writing_done"]
+        # Ran dry while the next passage is written: waiting. Stopped by
+        # someone (the player kept its current song): over.
+        return not story["writing_done"] and not stories.stopped_by_someone(state, current)
     playing = current.get("file") or ""
     path = sounds.file_of(sdk, playing)
     if path is None:

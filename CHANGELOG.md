@@ -2,6 +2,14 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.3
+
+- "Stop" (or "stop the music") during a bedtime story now ends the story.
+  Before, the story started playing again as soon as its next passage was
+  ready, so it took several stops to end it. Pausing and resuming a story
+  works as before, and a story whose next passage is still being written
+  carries on as soon as it's ready.
+
 ## 1.5.2
 
 - security fixes: the house tells at most six stories at once (one per room, two in browsers) and says so when it's full, by voice too; a story starts only in a room the house has; "surprise me" thinks of one set of ideas at a time

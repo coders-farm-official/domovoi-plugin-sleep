@@ -7,7 +7,7 @@
 [plugin]
 slug = "sleep"
 name = "Sleep Sounds"
-version = "1.5.2"
+version = "1.5.3"
 publisher = "Coders Farm"
 license = "MIT"
 description = "Per-room sleep sounds, synthesized locally (white, pink and brown noise, plus ocean waves, rain, thunderstorm, wind, a stream, a soft fan, crickets and a campfire, each built from its own parts) — no downloads, no accounts, works fully offline. 'Play rain sounds in the bedroom for 45 minutes' fades out and stops on its own; add your own recordings from the Sleep page. Nothing lands in your music library. Storytime: 'tell a huge bedtime story about otters in the kids room' — an AI story, written by the house's own model as it plays, read in the room's voice for as long as you ask."
