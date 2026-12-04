@@ -158,6 +158,15 @@ def session_key(story_id: int) -> str:
     return f"story:{story_id}"
 
 
+def stopped_by_someone(state: str | None, current: dict[str, Any] | None) -> bool:
+    """A stopped player that still has a current song was stopped: a bare
+    "Stop", "stop the music", the app's stop button. The player forgets its
+    current song only when it plays past the end of its queue, which is how
+    a story that ran dry while its next passage was written looks (reported
+    2026-12-03: each "Stop" came back with the next passage)."""
+    return state == "stop" and bool((current or {}).get("file"))
+
+
 def story_id_of(sound_key: str | None) -> int | None:
     if sound_key and sound_key.startswith("story:"):
         try:
@@ -678,9 +687,11 @@ async def write_passage(sdk: PluginSDK, story: dict[str, Any], *, words: int,
     return {"n": n, "filename": filename, "duration_sec": duration}
 
 
-async def _to_room(sdk: PluginSDK, story: dict[str, Any], seg: dict[str, Any]) -> None:
+async def _to_room(sdk: PluginSDK, story: dict[str, Any], seg: dict[str, Any]) -> bool:
     """Put a fresh passage in the story's room: the first one (or one
-    after the room ran dry) starts it, later ones join its queue."""
+    after the room ran dry) starts it, later ones join its queue. False
+    when the story isn't in the room any more (the room moved on, or
+    someone stopped it): the passage stays unplayed."""
     room_id = story["room_id"]
     client = await sdk.playback.mpd_client_for(room_id)
 
@@ -693,13 +704,25 @@ async def _to_room(sdk: PluginSDK, story: dict[str, Any], seg: dict[str, Any]) -
         except Exception:  # noqa: BLE001
             state = None
     if not ours and seg["n"] > 1:
-        return                       # the room moved on; the writer stops it
+        return False                 # the room moved on; the writer stops it
+    if ours and state == "stop":
+        try:
+            current = await client.current_song()
+        except Exception:  # noqa: BLE001 - unknown: treated as ran dry, as before
+            current = None
+        if stopped_by_someone(state, current):
+            # Someone stopped the story part-way: it ends here, rather than
+            # the next passage starting the room again.
+            sdk.now_playing.clear(room_id, source=sessions.NOW_PLAYING_SOURCE)
+            await sessions._deactivate(sdk, room_id, "stopped")
+            await _update(sdk, story["id"], status="stopped", notify="story")
+            return False
     # Minted only now: a mint ends any remote stream the room is playing.
     uri = await sounds.player_url(sdk, room_id, stories_dir(sdk) / seg["filename"])
     if ours and state != "stop":
         if not await client.queue_add_files([uri]):
             log.warning("storytime: room %s's player refused passage %s", room_id, seg["n"])
-        return
+        return True
     for _ in range(20):
         resp = await sdk.playback.play_url(
             room_id, uri, title=story_title(story), artist=None,
@@ -717,6 +740,7 @@ async def _to_room(sdk: PluginSDK, story: dict[str, Any], seg: dict[str, Any]) -
         title=story_title(story), mpd_uri=uri,
     )
     await sessions.deliver(sdk, resp, room_id)
+    return True
 
 
 def story_title(story: dict[str, Any]) -> str:
@@ -853,8 +877,7 @@ async def tick(sdk: PluginSDK) -> None:
                 if story["status"] not in LIVE:
                     continue         # stopped while it was being written
                 if story["room_id"]:
-                    await _to_room(sdk, story, seg)
-                    if final:
+                    if await _to_room(sdk, story, seg) and final:
                         await _finish_in_room(sdk, story)
             except Exception as e:  # noqa: BLE001 - one story's failure is its own
                 if not started and await get(sdk, story["id"]) is None:
