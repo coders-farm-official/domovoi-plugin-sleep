@@ -345,7 +345,7 @@ class SleepHandler(Handler):
             tail = f" for {_speak_minutes(effective)}, then I'll fade it out"
         else:
             tail = f" — it winds down on its own after about {_speak_minutes(int(cfg.file_length_min))}"
-        resp.text = f"{sound.title} in the {_speak_room(room_id)}{tail}. Sleep well."
+        resp.text = f"{sound.title} in the {self._say_room(room_id)}{tail}. Sleep well."
         return resp
 
     async def _stop(
@@ -359,7 +359,7 @@ class SleepHandler(Handler):
         }
         if room_id not in active:
             return self._reply(
-                ctx, f"No sleep sounds are playing in the {_speak_room(room_id)}."
+                ctx, f"No sleep sounds are playing in the {self._say_room(room_id)}."
             )
         resp = await sessions.stop(self.sdk, room_id, fade=False)
         resp.text = "Stopped the sounds."
@@ -394,7 +394,7 @@ class SleepHandler(Handler):
         return self._reply(
             ctx,
             f"Okay, {what}, about {_speak_minutes(minutes)} long, in the "
-            f"{_speak_room(room_id)}. It'll start in a moment.",
+            f"{self._say_room(room_id)}. It'll start in a moment.",
         )
 
     async def _stop_story(
@@ -411,7 +411,7 @@ class SleepHandler(Handler):
         ]
         if story_id is None and not live:
             return self._reply(
-                ctx, f"No story is playing in the {_speak_room(room_id)}."
+                ctx, f"No story is playing in the {self._say_room(room_id)}."
             )
         for st in live:
             await stories.mark_stopped(self.sdk, st["id"])
@@ -450,20 +450,50 @@ class SleepHandler(Handler):
         rooms = await self._known_rooms(session)
         if not rooms:
             return None, "No rooms are set up yet — connect a satellite first."
-        target = _compact(spoken_room)
-        for room in rooms:
-            if _compact(room) == target:
-                return room, ""
+        self._room_names = {room_id: name for room_id, name in rooms if name}
+        target = room_key(spoken_room)
+        if not target:
+            return None, f"I don't know a room called {spoken_room.strip()}."
+        # Its name in Settings → Rooms first ("Bedroom"), as the core's
+        # own room commands match, then its id.
+        by_name = [room_id for room_id, name in rooms if name and room_key(name) == target]
+        if len(by_name) == 1:
+            return by_name[0], ""
+        if len(by_name) > 1:
+            return None, (
+                f"More than one room is called {spoken_room.strip()}. "
+                "Ask from the room you mean."
+            )
+        for room_id, _name in rooms:
+            if room_key(room_id) == target:
+                return room_id, ""
         return None, f"I don't know a room called {spoken_room.strip()}."
 
-    async def _known_rooms(self, session: AsyncSession) -> list[str]:
-        # Read-only reference read of a core table (same convention as
-        # the acquisition correlations in the radio plugin) — writes to
-        # core tables stay behind SDK APIs.
+    async def _known_rooms(self, session: AsyncSession) -> list[tuple[str, str | None]]:
+        """(room id, its name or None) for every room with a music player.
+        Read-only reference reads of core tables (same convention as the
+        acquisition correlations in the radio plugin) — writes to core
+        tables stay behind SDK APIs. ``rooms`` (names) is Domovoi 1.5.0's;
+        an older core has ids only."""
+        has_names = (
+            await session.execute(text("SELECT to_regclass('public.rooms') IS NOT NULL"))
+        ).scalar()
+        if has_names:
+            rows = await session.execute(text(
+                "SELECT m.room_id, r.name FROM public.mpd_rooms m "
+                "LEFT JOIN public.rooms r ON r.room_id = m.room_id "
+                "ORDER BY m.room_id"
+            ))
+            return [(r[0], r[1]) for r in rows.all()]
         rows = await session.execute(
             text("SELECT room_id FROM public.mpd_rooms ORDER BY room_id")
         )
-        return [r[0] for r in rows.all()]
+        return [(r[0], None) for r in rows.all()]
+
+    def _say_room(self, room_id: str) -> str:
+        """How a reply says the room: its name when this turn read it."""
+        name = (getattr(self, "_room_names", None) or {}).get(room_id)
+        return " ".join(name.split()) if name else _speak_room(room_id)
 
     def _reply(self, ctx: Context, text_: str) -> Response:
         return Response(
@@ -484,11 +514,23 @@ def _parse_minutes(num: str | None, unit: str | None) -> int | None:
     return minutes
 
 
-def _compact(name: str) -> str:
-    cleaned = name.strip().lower()
-    if cleaned.startswith("the "):
-        cleaned = cleaned[4:]
-    return cleaned.replace(" ", "").replace("_", "").replace("-", "")
+_ROOM_WORD_RE = re.compile(r"[a-z0-9]+")
+_ARTICLES = frozenset({"the", "my", "our", "your", "a", "an"})
+
+
+def room_key(phrase: str) -> str:
+    """How a room's name or id compares with what was said, as the core's
+    room commands compare them (handlers/shared/rooms.py room_key): any
+    case, no articles, no spaces or punctuation, each word singular. So
+    "the Bedroom", "bedroom" and "bed room" are one room, as are "the
+    kids room", "Kids' Room" and "kids_room"."""
+    t = (phrase or "").lower().replace("\u2019", "'")
+    t = re.sub(r"'s\b", "s", t).replace("'", "")
+    words = _ROOM_WORD_RE.findall(t.replace("_", " ").replace("-", " "))
+    return "".join(
+        w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")) else w
+        for w in words if w not in _ARTICLES
+    )
 
 
 def _speak_room(room_id: str) -> str:
