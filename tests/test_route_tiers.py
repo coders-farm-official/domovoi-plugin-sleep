@@ -357,3 +357,51 @@ def test_the_catalog_carries_the_defaults(stub_sdk) -> None:
         "default_timer_min": int(stub_sdk.config.default_timer_min),
         "file_length_min": int(stub_sdk.config.file_length_min),
     }
+
+
+# ─── R7F-WEB-3: the routes a page loads BY URL (Domovoi 1.6.0) ───────────
+#
+# On SDK 1.27 the media cookie opens only plugin routes marked
+# ``@device_endpoint(by_url=True)``. The browser player's two streams are
+# loaded by an <audio>, and each asks the core's /sounds/files with the
+# caller's own credential, so both hops are marked. Nothing else is: the
+# exports and every JSON read go by header.
+
+CORE_BY_URL = {("GET", "/sounds/files")}
+WEB_BY_URL = {
+    ("GET", "/sounds/{key}/stream"),
+    ("GET", "/stories/{story_id}/segments/{n}/stream"),
+}
+
+
+def _by_url(router) -> set[tuple[str, str]]:
+    return {
+        (method, route.path)
+        for route in router.routes
+        if webkit.is_loaded_by_url(getattr(route, "endpoint", None))
+        for method in getattr(route, "methods", None) or ()
+        if method != "HEAD"
+    }
+
+
+@pytest.mark.skipif(not getattr(webkit, "DEVICE_ENDPOINT_BY_URL", False),
+                    reason="the core predates the by-URL marker (SDK 1.27)")
+def test_only_the_streams_are_loaded_by_url_on_both_hops() -> None:
+    _, router = _web()
+    assert _by_url(_core_router()) == CORE_BY_URL
+    assert _by_url(router) == WEB_BY_URL
+    # The marker never moves a route off the household tier.
+    assert all(CORE_TIERS[k] == "device" for k in CORE_BY_URL)
+    assert all(WEB_TIERS[k] == "device" for k in WEB_BY_URL)
+    assert webkit.by_url_conflicts([_core_router(), router]) == []
+
+
+def test_an_older_core_loads_the_routes_unmarked() -> None:
+    """Without the SDK 1.27 flag the plugin falls back to the plain
+    marker (an older core's device_endpoint takes no by_url)."""
+    if getattr(webkit, "DEVICE_ENDPOINT_BY_URL", False):
+        assert web_mod.by_url is not webkit.device_endpoint
+        assert core_mod.by_url is not core_mod.device_endpoint
+    else:
+        assert web_mod.by_url is webkit.device_endpoint
+        assert core_mod.by_url is core_mod.device_endpoint

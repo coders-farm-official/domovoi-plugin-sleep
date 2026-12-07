@@ -38,9 +38,20 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import domovoi.webkit as webkit
 from domovoi.webkit import device_endpoint
 
 log = logging.getLogger(__name__)
+
+# Domovoi 1.6.0 (SDK 1.27): the two stream routes are loaded BY URL (the
+# page's <audio> points at them), so they are marked: the media cookie
+# opens only marked routes. An older core has no marker and loads the
+# plugin as before.
+# (A plain alias first: an older core's install check reads
+# ``by_url = device_endpoint`` but not a conditional expression.)
+by_url = device_endpoint
+if getattr(webkit, "DEVICE_ENDPOINT_BY_URL", False):
+    by_url = device_endpoint(by_url=True)
 
 # Suffix → media type for the browser stream route. Matches the audio
 # extensions the catalog accepts for user-dropped files.
@@ -562,7 +573,7 @@ def build_router(ctx: Any) -> APIRouter:
         }
 
     @router.get("/stories/{story_id}/segments/{n}/stream")
-    @device_endpoint        # what a room or a browser is being told tonight
+    @by_url                 # what a browser is being told tonight (an <audio>)
     async def story_segment_stream(story_id: int, n: int, request: Request):
         """One passage's audio for the browser player: a household read
         like the story's words (the page adds the household token to the
@@ -662,7 +673,7 @@ def build_router(ctx: Any) -> APIRouter:
     # bytes are served from disk here (web and core share the host).
 
     @router.get("/sounds/{key}/stream")
-    @device_endpoint        # a household's own recordings are among them
+    @by_url                 # an <audio>; a household's own recordings are among them
     async def sound_stream(key: str, request: Request):
         """A sound's file for the browser player, a household read (the
         page adds the household token to the player's address)."""

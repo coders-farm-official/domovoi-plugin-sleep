@@ -36,6 +36,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from domovoi import sdk as domovoi_sdk
 from domovoi.sdk import PluginSDK, device_endpoint
 
 from domovoi_plugin_sleep import SCHEMA, sessions, sounds, stories
@@ -45,6 +46,16 @@ from domovoi_plugin_sleep.workers.story_writer import StoryWriter
 from domovoi_plugin_sleep.workers.timer import SleepTimer
 
 log = logging.getLogger(__name__)
+
+# Domovoi 1.6.0 (SDK 1.27): the web side's two stream routes are loaded BY
+# URL and ask GET /sounds/files with the caller's own credential (the
+# media cookie, for an <audio>), so that hop is marked too: the cookie
+# opens only marked routes. An older core loads the plugin as before.
+# (A plain alias first: an older core's install check reads
+# ``by_url = device_endpoint`` but not a conditional expression.)
+by_url = device_endpoint
+if getattr(domovoi_sdk, "DEVICE_ENDPOINT_BY_URL", False):
+    by_url = device_endpoint(by_url=True)
 
 
 def register(ctx: Any) -> None:
@@ -228,7 +239,7 @@ def _build_core_router(sdk: PluginSDK) -> APIRouter:
         }
 
     @router.get("/sounds/files")
-    @device_endpoint        # where the household's files live on this server
+    @by_url                 # where the household's files live on this server
     async def sound_files():
         """The sounds folder and each sound's file, for the web process's
         browser stream and upload routes (same host, separate process: it

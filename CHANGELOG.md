@@ -2,6 +2,17 @@
 
 Each version's notes, newest first. Every version is tagged `vX.Y.Z` and released with its zip and SHA256SUMS.
 
+## 1.5.7
+
+- Ready for Domovoi 1.6.0's tighter media cookie: the browser
+  player's two streams (`/sounds/{key}/stream` and
+  `/stories/{story_id}/segments/{n}/stream`) and the core read they
+  make with the caller's credential (`/v1/plugins/sleep/sounds/files`)
+  are marked as loaded by URL, so sounds and stories keep playing in
+  the browser once the cookie opens only marked routes. Every other
+  route is unchanged. Older Domovoi versions load the plugin as
+  before.
+
 ## 1.5.6
 
 - Number settings now have limits on Domovoi 1.5.1 and later, which
