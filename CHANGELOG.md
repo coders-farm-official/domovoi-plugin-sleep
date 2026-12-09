@@ -4,6 +4,9 @@ Each version's notes, newest first. Every version is tagged `vX.Y.Z` and release
 
 ## 1.5.7
 
+- A security contact (SECURITY.md) and the icon's licence notices
+  (THIRD_PARTY_NOTICES.md: Lucide ISC, Feather MIT); the README gains
+  Licence and Security sections.
 - Ready for Domovoi 1.6.0's tighter media cookie: the browser
   player's two streams (`/sounds/{key}/stream` and
   `/stories/{story_id}/segments/{n}/stream`) and the core read they

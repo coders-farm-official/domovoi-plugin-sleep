@@ -194,3 +194,14 @@ the handler's anchoring matrix (including the phrasings it must NOT
 claim), session lifecycle + fade/restore discipline + timer
 enforcement + reconciliation, the web surface, and a full loader
 round-trip against the radio, jellyfin, and romm corpora.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). The plugin icon (`web/static/icon.svg`) is
+adapted from [Lucide](https://lucide.dev) (ISC; its moon comes from Feather,
+MIT); both notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Security
+
+Found a security problem? Please don't open a public issue. Report it
+privately as described in [SECURITY.md](SECURITY.md).
